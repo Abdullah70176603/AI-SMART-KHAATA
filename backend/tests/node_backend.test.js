@@ -4,9 +4,12 @@ import http from 'node:http'
 import { createAppServer } from '../src/app.js'
 import { createVercelHandler } from '../../api/index.js'
 import {
+  createSpeechAccumulator,
   getSpeechRecognitionLang,
+  isQuotaExhaustedError,
   processVoiceWithFallback,
   shouldFallbackToBrowserSpeech,
+  shouldRestartSpeechRecognition,
 } from '../../frontend/src/utils/voiceFallback.js'
 import { normalizePgConnectionString } from '../src/db.js'
 import { sanitizeError, topologicalSortTransactions } from '../migrate_pg_to_neon.js'
@@ -1464,4 +1467,108 @@ test('Manual khata remains fully functional when OpenAI fails or quota is exceed
     process.env.OPENAI_API_KEY = prevOpenAI ?? ''
     await srv.close()
   }
+})
+
+test('SpeechRecognition accumulator preserves long multi-session speech, short commands, and 429 quota cooldown', async () => {
+  const acc = createSpeechAccumulator()
+
+  // Simulate 15-20s speech split across 3 Chrome auto-restarts
+  const mkRes = (text, isFinal) => Object.assign([{ transcript: text }], { isFinal })
+  acc.handleResultEvent([mkRes('Shahmeer ke account mein', true), mkRes('500 rupay', false)])
+  assert.equal(acc.getFullTranscript(), 'Shahmeer ke account mein 500 rupay')
+
+  // Chrome fires onend before marking "500 rupay" final -> commitSession must keep BOTH
+  acc.commitSession()
+  acc.handleResultEvent([mkRes('ka udhaar add karo', true)])
+  acc.commitSession()
+  acc.handleResultEvent([mkRes('aaj ke khate mein', false)])
+  acc.commitSession()
+
+  assert.equal(
+    acc.getFullTranscript(),
+    'Shahmeer ke account mein 500 rupay ka udhaar add karo aaj ke khate mein',
+  )
+
+  // Short command reset
+  acc.reset()
+  acc.handleResultEvent([mkRes('Ali 2000 payment', false)])
+  assert.equal(acc.commitSession(), 'Ali 2000 payment')
+
+  // Restart rules
+  assert.equal(shouldRestartSpeechRecognition('no-speech', false), true)
+  assert.equal(shouldRestartSpeechRecognition('network', false), true)
+  assert.equal(shouldRestartSpeechRecognition('', false), true)
+  assert.equal(shouldRestartSpeechRecognition('no-speech', true), false)
+  assert.equal(shouldRestartSpeechRecognition('not-allowed', false), false)
+  assert.equal(shouldRestartSpeechRecognition('audio-capture', false), false)
+  assert.equal(shouldRestartSpeechRecognition('aborted', false), false)
+
+  // 429 quota exhausted cooldown + instant skipOpenAiStt fallback
+  const quotaErr = {
+    response: { status: 429, data: { detail: 'OpenAI STT HTTP 429 (credit_balance_exhausted)' } },
+  }
+  assert.equal(isQuotaExhaustedError(quotaErr), true)
+
+  let quotaFlagged = false
+  let sttCalls = 0
+  const first = await processVoiceWithFallback({
+    audioBlob: new Blob([Buffer.alloc(300, 1)], { type: 'audio/webm' }),
+    voiceLanguage: 'roman_urdu',
+    browserTranscript: 'Shahmeer ka 500 rupay udhaar add karo.',
+    onQuotaExhausted: () => {
+      quotaFlagged = true
+    },
+    uploadStt: async () => {
+      sttCalls += 1
+      throw quotaErr
+    },
+    parseText: async (cmd) => ({
+      intent: 'transaction_draft',
+      tx_type: 'credit',
+      amount: 500,
+      matched_customer: { id: 1, full_name: 'Shahmeer' },
+      formatted_transcript: cmd,
+    }),
+  })
+  assert.equal(quotaFlagged, true)
+  assert.equal(sttCalls, 1)
+  assert.equal(first.source, 'browser_speech_fallback')
+  assert.equal(first.draft.amount, 500)
+
+  // Subsequent command during cooldown skips dead 429 STT completely
+  const second = await processVoiceWithFallback({
+    audioBlob: null,
+    voiceLanguage: 'roman_urdu',
+    browserTranscript: 'Ali ne 2000 diye hain.',
+    skipOpenAiStt: true,
+    uploadStt: async () => {
+      sttCalls += 1
+      throw new Error('Should not be called during cooldown')
+    },
+    parseText: async (cmd) => ({
+      intent: 'transaction_draft',
+      tx_type: 'payment',
+      amount: 2000,
+      formatted_transcript: cmd,
+    }),
+  })
+  assert.equal(sttCalls, 1)
+  assert.equal(second.draft.tx_type, 'payment')
+  assert.equal(second.draft.amount, 2000)
+
+  // Never discard capturedTranscript if parseText fails
+  await assert.rejects(
+    async () =>
+      processVoiceWithFallback({
+        audioBlob: null,
+        voiceLanguage: 'urdu',
+        browserTranscript: 'شاہمیر کے 500 روپے ادھار',
+        skipOpenAiStt: true,
+        uploadStt: async () => ({}),
+        parseText: async () => {
+          throw new Error('temporary parse failure')
+        },
+      }),
+    (err) => err.capturedTranscript === 'شاہمیر کے 500 روپے ادھار',
+  )
 })

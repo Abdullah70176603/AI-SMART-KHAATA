@@ -14,7 +14,12 @@ import {
 } from 'lucide-react'
 import api, { formatApiError } from '../api/client'
 import { formatPKR } from '../utils/format'
-import { getSpeechRecognitionLang, processVoiceWithFallback } from '../utils/voiceFallback'
+import {
+  createSpeechAccumulator,
+  getSpeechRecognitionLang,
+  processVoiceWithFallback,
+  shouldRestartSpeechRecognition,
+} from '../utils/voiceFallback'
 import CustomerCombobox from './CustomerCombobox'
 
 const SAMPLE_PROMPTS = [
@@ -62,43 +67,35 @@ export default function AIHubView({ customers, health, onRefresh }) {
   const mediaRecorderRef = useRef(null)
   const micStreamRef = useRef(null)
   const speechRecRef = useRef(null)
-  const speechFinalRef = useRef('')
-  const speechInterimRef = useRef('')
+  const speechAccRef = useRef(createSpeechAccumulator())
+  const speechRestartTimerRef = useRef(null)
+  const speechStartingRef = useRef(false)
+  const speechCanRestartRef = useRef(true)
+  const speechEndResolveRef = useRef(null)
+  const recorderStopResolveRef = useRef(null)
+  const userStoppedRef = useRef(true)
+  const recordingActiveRef = useRef(false)
+  const preferredMimeRef = useRef(null)
+  const openAiSttCooldownUntilRef = useRef(0)
   const timerRef = useRef(null)
   const chunksRef = useRef([])
   const inFlightVoiceRef = useRef(false)
 
   useEffect(() => {
-    let active = true
-    if (navigator.permissions?.query && navigator.mediaDevices?.getUserMedia) {
-      navigator.permissions
-        .query({ name: 'microphone' })
-        .then(async (perm) => {
-          if (active && perm.state === 'granted' && !micStreamRef.current) {
-            try {
-              const s = await navigator.mediaDevices.getUserMedia({
-                audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-              })
-              if (!active) {
-                s.getTracks().forEach((t) => t.stop())
-                return
-              }
-              s.getAudioTracks().forEach((t) => {
-                t.enabled = false
-              })
-              micStreamRef.current = s
-            } catch {
-              // Ignore silent pre-warm failure
-            }
-          }
-        })
-        .catch(() => {})
-    }
     return () => {
-      active = false
+      userStoppedRef.current = true
+      recordingActiveRef.current = false
       if (timerRef.current) clearInterval(timerRef.current)
+      if (speechRestartTimerRef.current) clearTimeout(speechRestartTimerRef.current)
       try {
         speechRecRef.current?.stop()
+      } catch {
+        // Ignore
+      }
+      try {
+        if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+          mediaRecorderRef.current.stop()
+        }
       } catch {
         // Ignore
       }
@@ -207,8 +204,11 @@ export default function AIHubView({ customers, health, onRefresh }) {
   const processVoiceBlob = async (blob, filename = 'voice-entry.webm', browserTranscript = '') => {
     if (inFlightVoiceRef.current) return
     const cleanBrowserText = String(browserTranscript || '').trim()
+    if (cleanBrowserText) {
+      setRecognizedText(cleanBrowserText)
+    }
     if ((!blob || blob.size < 100) && !cleanBrowserText) {
-      setAiError('Recording was empty or too short. Please hold and speak clearly before stopping.')
+      setAiError('Recording was empty or too short. Please press Record Voice, speak clearly, and then press Stop.')
       return
     }
     inFlightVoiceRef.current = true
@@ -216,13 +216,22 @@ export default function AIHubView({ customers, health, onRefresh }) {
     setAiSuccess('')
     setSttNotice('')
     setVoiceBusy(true)
-    setProcessingStage('Transcribing speech (OpenAI primary + Browser fallback)...')
+    const skipOpenAi = Date.now() < openAiSttCooldownUntilRef.current
+    setProcessingStage(
+      skipOpenAi
+        ? 'OpenAI STT quota exhausted — parsing Browser Speech transcript...'
+        : 'Transcribing speech (OpenAI primary + Browser fallback)...',
+    )
     try {
       const outcome = await processVoiceWithFallback({
         audioBlob: blob,
         filename,
         voiceLanguage,
         browserTranscript: cleanBrowserText,
+        skipOpenAiStt: skipOpenAi,
+        onQuotaExhausted: () => {
+          openAiSttCooldownUntilRef.current = Date.now() + 60000
+        },
         uploadStt: async (fileBlob, fname, lang) => {
           const fd = new FormData()
           fd.append('file', fileBlob, fname)
@@ -241,7 +250,7 @@ export default function AIHubView({ customers, health, onRefresh }) {
         },
       })
 
-      setRecognizedText(outcome.transcript || '')
+      setRecognizedText(outcome.transcript || cleanBrowserText || '')
       setSttLatencyMs(outcome.sttLatencyMs)
       if (outcome.fallbackNote) {
         setSttNotice(outcome.fallbackNote)
@@ -252,8 +261,9 @@ export default function AIHubView({ customers, health, onRefresh }) {
       setProcessingStage('')
     } catch (err) {
       setProcessingStage('')
-      if (cleanBrowserText && !recognizedText) {
-        setRecognizedText(cleanBrowserText)
+      const preserved = err?.capturedTranscript || cleanBrowserText
+      if (preserved) {
+        setRecognizedText(preserved)
       }
       setAiError(formatApiError(err))
     } finally {
@@ -321,105 +331,221 @@ export default function AIHubView({ customers, health, onRefresh }) {
     return stream
   }
 
+  const startSpeechRecognition = () => {
+    const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition
+    if (!SpeechRec || userStoppedRef.current || !recordingActiveRef.current) return
+    if (speechStartingRef.current || speechRecRef.current) return
+
+    const rec = new SpeechRec()
+    rec.continuous = true
+    rec.interimResults = true
+    rec.maxAlternatives = 1
+    rec.lang = getSpeechRecognitionLang(voiceLanguage)
+
+    rec.onstart = () => {
+      speechStartingRef.current = false
+    }
+
+    rec.onresult = (ev) => {
+      const combined = speechAccRef.current.handleResultEvent(ev.results)
+      if (combined) setLiveInterimText(combined)
+    }
+
+    rec.onerror = (ev) => {
+      const code = String(ev?.error || '').toLowerCase()
+      speechStartingRef.current = false
+      if (!shouldRestartSpeechRecognition(code, userStoppedRef.current)) {
+        speechCanRestartRef.current = false
+        if (code === 'not-allowed' || code === 'service-not-allowed') {
+          setSttNotice('Browser speech recognition permission was blocked. Allow microphone access in Chrome/Edge.')
+        } else if (code === 'audio-capture') {
+          setSttNotice('No active microphone detected by browser speech recognition.')
+        }
+      } else if (code === 'network') {
+        setSttNotice('Browser speech recognition had a brief network glitch — reconnecting automatically...')
+      }
+    }
+
+    rec.onend = () => {
+      speechStartingRef.current = false
+      speechAccRef.current.commitSession()
+      const currentText = speechAccRef.current.getFullTranscript()
+      if (currentText) setLiveInterimText(currentText)
+      speechRecRef.current = null
+
+      if (userStoppedRef.current || !recordingActiveRef.current) {
+        const resolveEnd = speechEndResolveRef.current
+        speechEndResolveRef.current = null
+        if (resolveEnd) resolveEnd()
+        return
+      }
+
+      // Keep SpeechRecognition alive across Chrome/Edge auto-stops until user presses Stop
+      if (speechCanRestartRef.current) {
+        if (speechRestartTimerRef.current) clearTimeout(speechRestartTimerRef.current)
+        speechRestartTimerRef.current = setTimeout(() => {
+          speechRestartTimerRef.current = null
+          if (!userStoppedRef.current && recordingActiveRef.current && speechCanRestartRef.current) {
+            startSpeechRecognition()
+          }
+        }, 180)
+      }
+    }
+
+    try {
+      speechRecRef.current = rec
+      speechStartingRef.current = true
+      rec.start()
+    } catch {
+      speechStartingRef.current = false
+      speechRecRef.current = null
+    }
+  }
+
   const startRecording = async () => {
-    if (recording || voiceBusy) return
+    if (recording || recordingActiveRef.current || voiceBusy) return
     setAiError('')
     setAiSuccess('')
     setSttNotice('')
     setLiveInterimText('')
-    speechFinalRef.current = ''
-    speechInterimRef.current = ''
+    speechAccRef.current.reset()
+    userStoppedRef.current = false
+    recordingActiveRef.current = true
+    speechCanRestartRef.current = true
+    speechStartingRef.current = false
+    if (speechRestartTimerRef.current) {
+      clearTimeout(speechRestartTimerRef.current)
+      speechRestartTimerRef.current = null
+    }
+
+    let mediaStarted = false
     try {
       const stream = await getOrInitMicStream()
       const preferredMime = pickSupportedMime()
+      preferredMimeRef.current = preferredMime || null
       const recorder = new MediaRecorder(stream, {
         ...(preferredMime ? { mimeType: preferredMime } : {}),
         audioBitsPerSecond: 24000,
       })
       chunksRef.current = []
       recorder.ondataavailable = (e) => {
-        if (e.data.size > 0) chunksRef.current.push(e.data)
+        if (e.data && e.data.size > 0) chunksRef.current.push(e.data)
       }
-      recorder.onstop = async () => {
-        if (timerRef.current) {
-          clearInterval(timerRef.current)
-          timerRef.current = null
-        }
-        try {
-          speechRecRef.current?.stop()
-        } catch {
-          // Ignore
-        }
-        // Brief pause allows browser SpeechRecognition to flush its final segment
-        await new Promise((resolve) => setTimeout(resolve, 250))
-        stream.getAudioTracks().forEach((t) => {
-          t.enabled = false
-        })
-        const mimeType = preferredMime || recorder.mimeType || 'audio/webm'
-        const ext = mimeType.includes('ogg') ? 'ogg' : mimeType.includes('mp4') ? 'm4a' : 'webm'
-        const blob = new Blob(chunksRef.current, { type: mimeType })
-        const capturedSpeech = `${speechFinalRef.current} ${speechInterimRef.current}`.trim()
-        setLiveInterimText('')
-        await processVoiceBlob(blob, `voice-entry.${ext}`, capturedSpeech)
+      recorder.onerror = () => {
+        // Never interrupt SpeechRecognition if MediaRecorder hits an unexpected glitch
+        setSttNotice('Audio recorder paused unexpectedly — live speech recognition is still listening.')
+      }
+      recorder.onstop = () => {
+        const resolveRec = recorderStopResolveRef.current
+        recorderStopResolveRef.current = null
+        if (resolveRec) resolveRec()
       }
       mediaRecorderRef.current = recorder
-      recorder.start(200)
-      setRecordingSeconds(0)
-      if (timerRef.current) clearInterval(timerRef.current)
-      timerRef.current = setInterval(() => {
-        setRecordingSeconds((s) => s + 1)
-      }, 1000)
-      setRecording(true)
-
-      const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition
-      if (SpeechRec) {
-        try {
-          const rec = new SpeechRec()
-          rec.continuous = true
-          rec.interimResults = true
-          rec.lang = getSpeechRecognitionLang(voiceLanguage)
-          rec.onresult = (ev) => {
-            let finalPart = ''
-            let interimPart = ''
-            for (let i = 0; i < ev.results.length; i++) {
-              const piece = ev.results[i][0]?.transcript || ''
-              if (ev.results[i].isFinal) {
-                finalPart += `${piece} `
-              } else {
-                interimPart += `${piece} `
-              }
-            }
-            if (finalPart.trim()) speechFinalRef.current = finalPart.trim()
-            speechInterimRef.current = interimPart.trim()
-            const combined = `${speechFinalRef.current} ${speechInterimRef.current}`.trim()
-            if (combined) setLiveInterimText(combined)
-          }
-          rec.onerror = () => {}
-          speechRecRef.current = rec
-          rec.start()
-        } catch {
-          // Ignore if SpeechRecognition cannot run concurrently
-        }
-      }
+      recorder.start(250)
+      mediaStarted = true
     } catch {
-      setAiError('Microphone access unavailable. You can upload an audio file or use AI text entry.')
+      // Allow browser SpeechRecognition to still work even if MediaRecorder fails
+      mediaRecorderRef.current = null
     }
+
+    const hasSpeechRec = Boolean(window.SpeechRecognition || window.webkitSpeechRecognition)
+    if (!mediaStarted && !hasSpeechRec) {
+      userStoppedRef.current = true
+      recordingActiveRef.current = false
+      setAiError('Microphone access unavailable. You can upload an audio file or use AI text entry.')
+      return
+    }
+
+    setRecordingSeconds(0)
+    if (timerRef.current) clearInterval(timerRef.current)
+    timerRef.current = setInterval(() => {
+      setRecordingSeconds((s) => s + 1)
+    }, 1000)
+    setRecording(true)
+
+    startSpeechRecognition()
   }
 
-  const stopRecording = () => {
-    if (!recording) return
+  const stopRecording = async () => {
+    if (!recordingActiveRef.current && !recording) return
+    userStoppedRef.current = true
+    recordingActiveRef.current = false
     setRecording(false)
     if (timerRef.current) {
       clearInterval(timerRef.current)
       timerRef.current = null
     }
-    try {
-      speechRecRef.current?.stop()
-    } catch {
-      // Ignore
+    if (speechRestartTimerRef.current) {
+      clearTimeout(speechRestartTimerRef.current)
+      speechRestartTimerRef.current = null
     }
-    setProcessingStage('Finalizing audio...')
-    mediaRecorderRef.current?.stop()
+    setProcessingStage('Finalizing speech transcript...')
+
+    // 1. Wait cleanly for SpeechRecognition final onresult/onend (bounded at 900ms)
+    const activeRec = speechRecRef.current
+    const speechWait = activeRec
+      ? new Promise((resolve) => {
+          let done = false
+          const finish = () => {
+            if (done) return
+            done = true
+            clearTimeout(tid)
+            speechEndResolveRef.current = null
+            resolve()
+          }
+          speechEndResolveRef.current = finish
+          const tid = setTimeout(finish, 900)
+          try {
+            activeRec.stop()
+          } catch {
+            finish()
+          }
+        })
+      : Promise.resolve()
+
+    // 2. Wait cleanly for MediaRecorder onstop (bounded at 900ms)
+    const activeMedia = mediaRecorderRef.current
+    const mediaWait =
+      activeMedia && activeMedia.state !== 'inactive'
+        ? new Promise((resolve) => {
+            let done = false
+            const finish = () => {
+              if (done) return
+              done = true
+              clearTimeout(tid)
+              recorderStopResolveRef.current = null
+              resolve()
+            }
+            recorderStopResolveRef.current = finish
+            const tid = setTimeout(finish, 900)
+            try {
+              activeMedia.stop()
+            } catch {
+              finish()
+            }
+          })
+        : Promise.resolve()
+
+    await Promise.all([speechWait, mediaWait])
+
+    // Commit any trailing interim words before reading final accumulated transcript
+    speechAccRef.current.commitSession()
+    const capturedSpeech = speechAccRef.current.getFullTranscript()
+    setLiveInterimText('')
+
+    // Release microphone tracks cleanly after both recorders finished
+    if (micStreamRef.current) {
+      micStreamRef.current.getTracks().forEach((t) => t.stop())
+      micStreamRef.current = null
+    }
+
+    const mimeType = preferredMimeRef.current || activeMedia?.mimeType || 'audio/webm'
+    const ext = mimeType.includes('ogg') ? 'ogg' : mimeType.includes('mp4') ? 'm4a' : 'webm'
+    const blob = chunksRef.current.length ? new Blob(chunksRef.current, { type: mimeType }) : null
+    chunksRef.current = []
+    mediaRecorderRef.current = null
+
+    await processVoiceBlob(blob, `voice-entry.${ext}`, capturedSpeech)
   }
 
   const handleAudioUpload = async (e) => {

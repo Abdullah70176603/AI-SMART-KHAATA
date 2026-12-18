@@ -1,14 +1,45 @@
 /**
- * Pure voice-recognition fallback orchestrator:
- * 1. Tries primary OpenAI STT (/api/ai/transcribe-voice).
- * 2. On HTTP 429, 503, 504, or request timeout, automatically falls back to
- *    browser-captured SpeechRecognition transcript and parses it via /api/ai/parse-text.
+ * Voice recognition lifecycle accumulator & OpenAI-to-Browser fallback orchestrator:
+ * 1. Accumulates partial and final SpeechRecognition transcripts across browser auto-restarts
+ *    so long speech (10–20s+) and brief pauses never lose earlier or trailing words.
+ * 2. Tries primary OpenAI STT (/api/ai/transcribe-voice) whenever available.
+ * 3. On HTTP 429, 503, 504, timeout, or network error (or active 429 quota cooldown),
+ *    automatically falls back to the browser-captured transcript and parses it via /api/ai/parse-text.
  */
+
+const FATAL_SPEECH_ERRORS = new Set([
+  'not-allowed',
+  'service-not-allowed',
+  'audio-capture',
+  'bad-grammar',
+  'language-not-supported',
+])
 
 export function getSpeechRecognitionLang(voiceLanguage) {
   const mode = String(voiceLanguage || 'roman_urdu').toLowerCase()
   if (mode === 'urdu') return 'ur-PK'
   return 'en-PK'
+}
+
+export function shouldRestartSpeechRecognition(errorCode, userStopped = false) {
+  if (userStopped) return false
+  const code = String(errorCode || '').toLowerCase()
+  if (!code) return true
+  if (FATAL_SPEECH_ERRORS.has(code)) return false
+  if (code === 'aborted') return false
+  // Transient codes like 'no-speech' or brief 'network' interruptions should auto-resume
+  return true
+}
+
+export function isQuotaExhaustedError(err) {
+  const status = Number(err?.response?.status || err?.status || 0)
+  if (status !== 429) return false
+  const detail = String(err?.response?.data?.detail || err?.message || '').toLowerCase()
+  return (
+    detail.includes('credit_balance_exhausted') ||
+    detail.includes('insufficient_quota') ||
+    detail.includes('no credits remaining')
+  )
 }
 
 export function shouldFallbackToBrowserSpeech(err) {
@@ -18,15 +49,110 @@ export function shouldFallbackToBrowserSpeech(err) {
   return err?.code === 'ECONNABORTED' || msg.includes('timeout') || msg.includes('network error')
 }
 
+function appendUniqueSegment(baseText, nextSegment) {
+  const base = String(baseText || '').trim()
+  const next = String(nextSegment || '').trim()
+  if (!next) return base
+  if (!base) return next
+  const lowerBase = base.toLowerCase()
+  const lowerNext = next.toLowerCase()
+  if (lowerBase.endsWith(lowerNext)) return base
+  return `${base} ${next}`.replace(/\s+/g, ' ').trim()
+}
+
+/**
+ * Accumulates SpeechRecognition results across multiple auto-restarted sessions
+ * without overwriting previously finalized words.
+ */
+export function createSpeechAccumulator() {
+  let committed = ''
+  let sessionFinal = ''
+  let sessionInterim = ''
+
+  return {
+    reset() {
+      committed = ''
+      sessionFinal = ''
+      sessionInterim = ''
+    },
+    handleResultEvent(results) {
+      let nextFinal = ''
+      let nextInterim = ''
+      const len = results?.length || 0
+      for (let i = 0; i < len; i++) {
+        const res = results[i]
+        const piece = String(res?.[0]?.transcript || '').trim()
+        if (!piece) continue
+        if (res.isFinal) {
+          nextFinal = appendUniqueSegment(nextFinal, piece)
+        } else {
+          nextInterim = appendUniqueSegment(nextInterim, piece)
+        }
+      }
+      if (nextFinal) sessionFinal = nextFinal
+      sessionInterim = nextInterim
+      return this.getFullTranscript()
+    },
+    commitSession() {
+      if (sessionFinal) {
+        committed = appendUniqueSegment(committed, sessionFinal)
+        sessionFinal = ''
+      }
+      if (sessionInterim) {
+        // Preserve trailing interim words if the browser ended the session before marking isFinal
+        committed = appendUniqueSegment(committed, sessionInterim)
+        sessionInterim = ''
+      }
+      return committed
+    },
+    getFullTranscript() {
+      let text = committed
+      if (sessionFinal) text = appendUniqueSegment(text, sessionFinal)
+      if (sessionInterim) text = appendUniqueSegment(text, sessionInterim)
+      return text.trim()
+    },
+  }
+}
+
 export async function processVoiceWithFallback({
   audioBlob,
   filename = 'voice-entry.webm',
   voiceLanguage = 'roman_urdu',
   browserTranscript = '',
+  skipOpenAiStt = false,
+  onQuotaExhausted,
   uploadStt,
   parseText,
 }) {
   const fallbackText = String(browserTranscript || '').trim()
+
+  if (skipOpenAiStt) {
+    if (!fallbackText) {
+      const e = new Error(
+        'OpenAI STT quota is exhausted (HTTP 429) and browser speech recognition did not capture speech. Use Chrome/Edge mic or type your command in the box.',
+      )
+      e.noTranscript = true
+      throw e
+    }
+    try {
+      const parsed = await parseText(fallbackText, voiceLanguage)
+      const finalTranscript = parsed.formatted_transcript || fallbackText
+      return {
+        source: 'browser_speech_fallback',
+        transcript: finalTranscript,
+        sttLatencyMs: null,
+        draft: {
+          ...parsed,
+          transcript: finalTranscript,
+          output_language: voiceLanguage,
+        },
+        fallbackNote: 'OpenAI STT quota exhausted (HTTP 429) — recognized via Browser Speech Recognition.',
+      }
+    } catch (parseErr) {
+      parseErr.capturedTranscript = fallbackText
+      throw parseErr
+    }
+  }
 
   try {
     const sttData = await uploadStt(audioBlob, filename, voiceLanguage)
@@ -53,7 +179,12 @@ export async function processVoiceWithFallback({
     throw new Error('Speech was unclear or silent. Please try speaking again.')
   } catch (err) {
     if (!shouldFallbackToBrowserSpeech(err)) {
+      if (fallbackText) err.capturedTranscript = fallbackText
       throw err
+    }
+
+    if (isQuotaExhaustedError(err) && typeof onQuotaExhausted === 'function') {
+      onQuotaExhausted(err)
     }
 
     const status = Number(err?.response?.status || err?.status || 0)
@@ -68,18 +199,23 @@ export async function processVoiceWithFallback({
       throw e
     }
 
-    const parsed = await parseText(fallbackText, voiceLanguage)
-    const finalTranscript = parsed.formatted_transcript || fallbackText
-    return {
-      source: 'browser_speech_fallback',
-      transcript: finalTranscript,
-      sttLatencyMs: null,
-      draft: {
-        ...parsed,
+    try {
+      const parsed = await parseText(fallbackText, voiceLanguage)
+      const finalTranscript = parsed.formatted_transcript || fallbackText
+      return {
+        source: 'browser_speech_fallback',
         transcript: finalTranscript,
-        output_language: voiceLanguage,
-      },
-      fallbackNote: `OpenAI STT unavailable (${reasonTag}) — recognized via Browser Speech Recognition.`,
+        sttLatencyMs: null,
+        draft: {
+          ...parsed,
+          transcript: finalTranscript,
+          output_language: voiceLanguage,
+        },
+        fallbackNote: `OpenAI STT unavailable (${reasonTag}) — recognized via Browser Speech Recognition.`,
+      }
+    } catch (parseErr) {
+      parseErr.capturedTranscript = fallbackText
+      throw parseErr
     }
   }
 }
