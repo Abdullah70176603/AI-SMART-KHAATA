@@ -8,14 +8,13 @@ An AI-powered Khata / Udhaar credit management system built for **AL JANNAT Stor
 - **Backend API**: Pure Node.js (`node:http`, `pg`, `openai` only — zero Express, zero Python/FastAPI) exposed locally via [server.js](backend/src/server.js) and on Vercel via unified serverless router [api/index.js](api/index.js).
 - **Database**: Neon PostgreSQL (`DATABASE_URL` pooled connection string).
 - **Key Features**:
-  - **Deterministic Ledger (`backend/src/services/ledgerService.js`)**: Integer paisa accounting (`Outstanding = Confirmed Credit - Confirmed Payments + Adjustments`), reversals, idempotency, 15s duplicate guard, and `audit_logs`.
-  - **AI Hub (`backend/src/services/aiService.js`)**: OpenAI STT (Roman Urdu, English, Urdu) with automatic new-customer pending voice sessions, Vision receipt extraction, text parsing, DB-grounded chatbot, and daily executive report.
-  - **UltraMsg WhatsApp (`backend/src/services/ultramsgService.js`)**: Opt-in consent enforcement, honest delivery status, webhook verification, rate-limited bulk reminders, and Vercel Cron (`/api/cron/reminders`).
+  - **Deterministic Ledger (`backend/src/services/ledgerService.js`)**: Integer paisa accounting (`Outstanding = Confirmed Credit - Confirmed Payments + Adjustments`), reversals, idempotency, 15s duplicate guard, and `audit_logs`. Manual khata works independently without AI.
+  - **AI Studio (`backend/src/services/aiService.js`)**: OpenAI STT (Roman Urdu, English, Urdu) with browser SpeechRecognition fallback, automatic new-customer pending voice sessions, Vision receipt extraction, text parsing, DB-grounded chatbot, and daily executive report.
   - **ML Analytics (`backend/src/services/mlService.js`)**: Pure-JS Random Forest risk scoring, K-Means segmentation, Isolation Forest anomalies, Ridge 7-day forecast, and honest `"Insufficient Data"` live thresholds.
 
 ## Local Development
 
-1. Copy `.env.example` to `.env` and configure `DATABASE_URL` (Neon pooled PostgreSQL URL), `OPENAI_API_KEY`, and UltraMsg variables.
+1. Copy `.env.example` to `.env` and configure `DATABASE_URL` (Neon pooled PostgreSQL URL) and `OPENAI_API_KEY`.
 2. Start backend (`http://127.0.0.1:8000`):
    ```powershell
    cd backend

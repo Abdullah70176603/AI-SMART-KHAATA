@@ -16,7 +16,6 @@ export default function CustomerCombobox({
   const [newName, setNewName] = useState('')
   const [newPhone, setNewPhone] = useState('')
   const [newLimit, setNewLimit] = useState('20000')
-  const [newConsent, setNewConsent] = useState(true)
   const [createErr, setCreateErr] = useState('')
   const [createSuccess, setCreateSuccess] = useState('')
   const [savingNew, setSavingNew] = useState(false)
@@ -75,7 +74,6 @@ export default function CustomerCombobox({
     setNewName(trimmed)
     setNewPhone('')
     setNewLimit('20000')
-    setNewConsent(true)
     setCreateErr('')
     setCreatingNew(true)
     setOpen(false)
@@ -97,9 +95,7 @@ export default function CustomerCombobox({
       const res = await api.post('/api/customers', {
         full_name: cleanName,
         phone_number: newPhone.trim(),
-        whatsapp_number: newPhone.trim(),
         credit_limit: Number(newLimit) || 20000,
-        whatsapp_consent: newConsent,
         reminder_enabled: true,
       })
       const created = res.data
@@ -270,15 +266,7 @@ export default function CustomerCombobox({
               />
             </div>
           </div>
-          <div className="flex items-center justify-between pt-1">
-            <label className="flex items-center gap-1.5 text-[11px] text-[var(--text-main)] cursor-pointer">
-              <input
-                type="checkbox"
-                checked={newConsent}
-                onChange={(e) => setNewConsent(e.target.checked)}
-              />
-              <span>WhatsApp Opt-In</span>
-            </label>
+          <div className="flex items-center justify-end pt-1">
             <button
               type="button"
               disabled={savingNew}

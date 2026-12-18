@@ -12,10 +12,6 @@ import { normalizePgConnectionString } from '../src/db.js'
 import { sanitizeError, topologicalSortTransactions } from '../migrate_pg_to_neon.js'
 import { seedInitialData } from '../src/services/ledgerService.js'
 import { setOpenAIClientFactory } from '../src/services/aiService.js'
-import {
-  buildMessageText,
-  getUltramsgInstanceBaseUrl,
-} from '../src/services/ultramsgService.js'
 
 /**
  * Lightweight in-memory SQL store implementing the exact queries used by the Node.js services,
@@ -728,74 +724,6 @@ test('pending AI transactions, confirm, reject, and reversals', async () => {
   }
 })
 
-test('UltraMsg URL normalization, honest status, consent, and webhook verification', async () => {
-  const prevInst = process.env.ULTRAMSG_INSTANCE_ID
-  const prevTok = process.env.ULTRAMSG_TOKEN
-  const prevUrl = process.env.ULTRAMSG_BASE_URL
-  const prevHook = process.env.ULTRAMSG_WEBHOOK_SECRET
-  const origFetch = globalThis.fetch
-
-  process.env.ULTRAMSG_INSTANCE_ID = 'instance198832'
-  process.env.ULTRAMSG_TOKEN = 'secret_tok'
-  process.env.ULTRAMSG_BASE_URL = 'https://api.ultramsg.com/instance198832/'
-  process.env.ULTRAMSG_WEBHOOK_SECRET = 'hook_sec'
-
-  assert.equal(getUltramsgInstanceBaseUrl(), 'https://api.ultramsg.com/instance198832')
-  const msg = buildMessageText('new_credit', { full_name: 'Shahmeer' }, 3080, 1580)
-  assert.ok(msg.includes('Rs. 1,580'))
-  assert.ok(msg.includes('Rs. 3,080'))
-
-  const srv = await startTestServer()
-  globalThis.fetch = async (url, init) => {
-    if (String(url).includes('api.ultramsg.com')) {
-      return new Response(JSON.stringify({ sent: 'true', id: 'um_node_101' }), { status: 200 })
-    }
-    return origFetch(url, init)
-  }
-
-  try {
-    const r = await origFetch(`${srv.baseUrl}/api/whatsapp/send-reminder`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ customer_id: 1 }),
-    })
-    assert.equal(r.status, 200)
-    const body = await r.json()
-    assert.equal(body.status, 'submitted')
-    assert.equal(body.provider_message_id, 'um_node_101')
-
-    const badHook = await origFetch(`${srv.baseUrl}/api/whatsapp/webhook?secret=wrong`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: 'um_node_101', ack: 2 }),
-    })
-    assert.equal(badHook.status, 403)
-
-    const okHook = await origFetch(`${srv.baseUrl}/api/whatsapp/webhook?secret=hook_sec`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: 'um_node_101', ack: 2 }),
-    })
-    assert.equal(okHook.status, 200)
-    assert.equal((await okHook.json()).status, 'delivered')
-
-    // Hassan (id=4) has whatsapp_consent=false
-    const noConsent = await origFetch(`${srv.baseUrl}/api/whatsapp/send-reminder`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ customer_id: 4 }),
-    })
-    assert.equal(noConsent.status, 400)
-  } finally {
-    globalThis.fetch = origFetch
-    process.env.ULTRAMSG_INSTANCE_ID = prevInst ?? ''
-    process.env.ULTRAMSG_TOKEN = prevTok ?? ''
-    process.env.ULTRAMSG_BASE_URL = prevUrl ?? ''
-    process.env.ULTRAMSG_WEBHOOK_SECRET = prevHook ?? ''
-    await srv.close()
-  }
-})
-
 test('AI text parsing, rupay/pay fix, chatbot, and automatic voice new-customer workflow', async () => {
   const prevOpenAI = process.env.OPENAI_API_KEY
   process.env.OPENAI_API_KEY = '' // Test deterministic fallback first
@@ -1006,68 +934,6 @@ test('transaction idempotency, 15s duplicate guard, customer patch, and audit lo
   }
 })
 
-test('UltraMsg pause-all, resume-all, and retry-failed workflow', async () => {
-  const prevInst = process.env.ULTRAMSG_INSTANCE_ID
-  const prevTok = process.env.ULTRAMSG_TOKEN
-  const prevUrl = process.env.ULTRAMSG_BASE_URL
-  process.env.ULTRAMSG_INSTANCE_ID = 'instance99999'
-  process.env.ULTRAMSG_TOKEN = 'test-token-123'
-  process.env.ULTRAMSG_BASE_URL = 'https://api.ultramsg.com'
-
-  let callCount = 0
-  const origFetch = globalThis.fetch
-  globalThis.fetch = async (url, opts) => {
-    if (String(url).startsWith('https://api.ultramsg.com/')) {
-      callCount += 1
-      if (callCount === 1) {
-        return new Response('Provider timeout', { status: 500 })
-      }
-      return new Response(JSON.stringify({ sent: 'true', id: 'wamid-retry-ok' }), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      })
-    }
-    return origFetch(url, opts)
-  }
-
-  const srv = await startTestServer()
-  try {
-    const failRes = await origFetch(`${srv.baseUrl}/api/whatsapp/send-reminder`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ customer_id: 1 }),
-    })
-    assert.equal(failRes.status, 200)
-    assert.equal((await failRes.json()).status, 'failed')
-
-    const pauseRes = await (
-      await origFetch(`${srv.baseUrl}/api/whatsapp/pause-all`, { method: 'POST' })
-    ).json()
-    assert.equal(pauseRes.pause_all_automated, true)
-
-    const resumeRes = await (
-      await origFetch(`${srv.baseUrl}/api/whatsapp/resume-all`, { method: 'POST' })
-    ).json()
-    assert.equal(resumeRes.pause_all_automated, false)
-
-    const retryRes = await (
-      await origFetch(`${srv.baseUrl}/api/whatsapp/retry-failed`, { method: 'POST' })
-    ).json()
-    assert.equal(retryRes.retried, 1)
-    assert.equal(retryRes.succeeded, 1)
-
-    const dashAfter = await (await origFetch(`${srv.baseUrl}/api/whatsapp/dashboard`)).json()
-    assert.equal(dashAfter.logs[0].status, 'submitted')
-    assert.equal(dashAfter.logs[0].provider_message_id, 'wamid-retry-ok')
-  } finally {
-    globalThis.fetch = origFetch
-    process.env.ULTRAMSG_INSTANCE_ID = prevInst ?? ''
-    process.env.ULTRAMSG_TOKEN = prevTok ?? ''
-    process.env.ULTRAMSG_BASE_URL = prevUrl ?? ''
-    await srv.close()
-  }
-})
-
 test('AI receipt vision, parse-voice, daily-report, and activity logs', async () => {
   const prevOpenAI = process.env.OPENAI_API_KEY
   process.env.OPENAI_API_KEY = 'sk-test-node-mock'
@@ -1145,26 +1011,9 @@ test('AI receipt vision, parse-voice, daily-report, and activity logs', async ()
   }
 })
 
-test('remaining frontend endpoints: customer ledger, AI status, voice cancel/complete, settings & bulk reminders', async () => {
-  const prevInst = process.env.ULTRAMSG_INSTANCE_ID
-  const prevTok = process.env.ULTRAMSG_TOKEN
-  const prevUrl = process.env.ULTRAMSG_BASE_URL
+test('remaining frontend endpoints: customer ledger, AI status, and voice cancel/complete', async () => {
   const prevOpenAI = process.env.OPENAI_API_KEY
-  process.env.ULTRAMSG_INSTANCE_ID = 'instance99999'
-  process.env.ULTRAMSG_TOKEN = 'test-token-123'
-  process.env.ULTRAMSG_BASE_URL = 'https://api.ultramsg.com'
   process.env.OPENAI_API_KEY = 'sk-test-node-mock'
-
-  const origFetch = globalThis.fetch
-  globalThis.fetch = async (url, opts) => {
-    if (String(url).startsWith('https://api.ultramsg.com/')) {
-      return new Response(JSON.stringify({ sent: 'true', id: 'wamid-bulk-1' }), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      })
-    }
-    return origFetch(url, opts)
-  }
 
   setOpenAIClientFactory(() => ({
     audio: {
@@ -1176,20 +1025,20 @@ test('remaining frontend endpoints: customer ledger, AI status, voice cancel/com
 
   const srv = await startTestServer()
   try {
-    const custTx = await (await origFetch(`${srv.baseUrl}/api/customers/1/transactions`)).json()
+    const custTx = await (await fetch(`${srv.baseUrl}/api/customers/1/transactions`)).json()
     assert.ok(Array.isArray(custTx) && custTx.length >= 4)
 
-    const aiStatus = await (await origFetch(`${srv.baseUrl}/api/ai/status`)).json()
+    const aiStatus = await (await fetch(`${srv.baseUrl}/api/ai/status`)).json()
     assert.equal(aiStatus.openai_configured, true)
 
     // Voice session cancel path
     const fd1 = new FormData()
     fd1.append('file', new Blob([Buffer.alloc(300, 1)], { type: 'audio/webm' }), 'c.webm')
     const tv1 = await (
-      await origFetch(`${srv.baseUrl}/api/ai/transcribe-voice`, { method: 'POST', body: fd1 })
+      await fetch(`${srv.baseUrl}/api/ai/transcribe-voice`, { method: 'POST', body: fd1 })
     ).json()
     const token1 = tv1.draft.pending_session_token
-    const cancelRes = await origFetch(`${srv.baseUrl}/api/ai/voice-pending/${token1}/cancel`, {
+    const cancelRes = await fetch(`${srv.baseUrl}/api/ai/voice-pending/${token1}/cancel`, {
       method: 'POST',
     })
     assert.equal(cancelRes.status, 200)
@@ -1199,35 +1048,16 @@ test('remaining frontend endpoints: customer ledger, AI status, voice cancel/com
     const fd2 = new FormData()
     fd2.append('file', new Blob([Buffer.alloc(300, 1)], { type: 'audio/webm' }), 'd.webm')
     const tv2 = await (
-      await origFetch(`${srv.baseUrl}/api/ai/transcribe-voice`, { method: 'POST', body: fd2 })
+      await fetch(`${srv.baseUrl}/api/ai/transcribe-voice`, { method: 'POST', body: fd2 })
     ).json()
     const token2 = tv2.draft.pending_session_token
-    const markRes = await origFetch(`${srv.baseUrl}/api/ai/voice-pending/${token2}/mark-completed`, {
+    const markRes = await fetch(`${srv.baseUrl}/api/ai/voice-pending/${token2}/mark-completed`, {
       method: 'POST',
     })
     assert.equal(markRes.status, 200)
     assert.equal((await markRes.json()).status, 'completed')
-
-    // PATCH /api/whatsapp/settings + bulk reminder queue
-    const patchSettings = await (
-      await origFetch(`${srv.baseUrl}/api/whatsapp/settings`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ daily_reminder_enabled: true, rate_limit_seconds: 0.5 }),
-      })
-    ).json()
-    assert.equal(patchSettings.daily_reminder_enabled, true)
-
-    const bulk = await (
-      await origFetch(`${srv.baseUrl}/api/whatsapp/send-all-reminders`, { method: 'POST' })
-    ).json()
-    assert.ok(bulk.sent >= 1)
   } finally {
-    globalThis.fetch = origFetch
     setOpenAIClientFactory(null)
-    process.env.ULTRAMSG_INSTANCE_ID = prevInst ?? ''
-    process.env.ULTRAMSG_TOKEN = prevTok ?? ''
-    process.env.ULTRAMSG_BASE_URL = prevUrl ?? ''
     process.env.OPENAI_API_KEY = prevOpenAI ?? ''
     await srv.close()
   }
@@ -1250,9 +1080,7 @@ test('PG-to-Neon migration helpers sort self-referencing reversals and redact se
   assert.ok(redacted.includes('[REDACTED_POSTGRES_URL]'))
 })
 
-test('Vercel serverless catch-all handler: URL normalization, pre-parsed JSON req.body, CORS, and cron auth', async () => {
-  const prevCron = process.env.CRON_SECRET
-  process.env.CRON_SECRET = 'cron-secret-999'
+test('Vercel serverless catch-all handler: URL normalization, pre-parsed JSON req.body, CORS, and no WhatsApp', async () => {
   const db = createInMemoryDb()
   await seedInitialData(db)
   const vercelHandler = createVercelHandler(db)
@@ -1318,16 +1146,14 @@ test('Vercel serverless catch-all handler: URL normalization, pre-parsed JSON re
     assert.equal(postRes.status, 201)
     assert.equal((await postRes.json()).full_name, 'Zain Vercel')
 
-    // 4. Cron secret authorization
-    const unauth = await fetch(`${baseUrl}/api/cron/reminders`)
-    assert.equal(unauth.status, 401)
-    const authOk = await fetch(`${baseUrl}/api/cron/reminders`, {
-      headers: { Authorization: 'Bearer cron-secret-999' },
-    })
-    assert.equal(authOk.status, 200)
-    assert.equal((await authOk.json()).paused, false)
+    // 4. WhatsApp & cron routes cleanly removed (404) and omitted from health/dashboard
+    const hBody = await (await fetch(`${baseUrl}/api/health`)).json()
+    assert.equal('ultramsg_configured' in hBody, false)
+    const waGone = await fetch(`${baseUrl}/api/whatsapp/dashboard`)
+    assert.equal(waGone.status, 404)
+    const cronGone = await fetch(`${baseUrl}/api/cron/reminders`)
+    assert.equal(cronGone.status, 404)
   } finally {
-    process.env.CRON_SECRET = prevCron ?? ''
     await new Promise((resolve) => server.close(resolve))
   }
 })
@@ -1589,37 +1415,15 @@ test('Complete voice-to-database pipeline: OpenAI 429 fallback to Browser Speech
   }
 })
 
-test('OpenAI and UltraMsg isolation: concurrent execution, OpenAI failure isolation, and UltraMsg failure isolation', async () => {
-  const prevInst = process.env.ULTRAMSG_INSTANCE_ID
-  const prevTok = process.env.ULTRAMSG_TOKEN
-  const prevUrl = process.env.ULTRAMSG_BASE_URL
+test('Manual khata remains fully functional when OpenAI fails or quota is exceeded', async () => {
   const prevOpenAI = process.env.OPENAI_API_KEY
-  const origFetch = globalThis.fetch
-
-  process.env.ULTRAMSG_INSTANCE_ID = 'instance777'
-  process.env.ULTRAMSG_TOKEN = 'wa-tok-777'
-  process.env.ULTRAMSG_BASE_URL = 'https://api.ultramsg.com'
   process.env.OPENAI_API_KEY = 'sk-isolation-test'
 
-  let waShouldFail = false
-  globalThis.fetch = async (url, opts) => {
-    if (String(url).startsWith('https://api.ultramsg.com/')) {
-      if (waShouldFail) return new Response('UltraMsg Gateway Down', { status: 500 })
-      return new Response(JSON.stringify({ sent: 'true', id: 'wamid-iso-ok' }), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      })
-    }
-    return origFetch(url, opts)
-  }
-
-  let aiShouldFail = false
   setOpenAIClientFactory(() => ({
     chat: {
       completions: {
         create: async () => {
-          if (aiShouldFail) throw new Error('OpenAI 429 quota exceeded')
-          return { choices: [{ message: { content: 'Verified store total answer.' } }] }
+          throw new Error('OpenAI 429 insufficient_quota')
         },
       },
     },
@@ -1627,37 +1431,13 @@ test('OpenAI and UltraMsg isolation: concurrent execution, OpenAI failure isolat
 
   const srv = await startTestServer()
   try {
-    // 1. Concurrent OpenAI + UltraMsg operations succeed independently
-    const [chatRes, waRes] = await Promise.all([
-      origFetch(`${srv.baseUrl}/api/ai/chatbot`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ question: 'Total outstanding balance kitna hai?' }),
-      }),
-      origFetch(`${srv.baseUrl}/api/whatsapp/send-reminder`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ customer_id: 1 }),
-      }),
-    ])
-    assert.equal(chatRes.status, 200)
-    assert.equal(waRes.status, 200)
-    assert.equal((await waRes.json()).status, 'submitted')
-
-    // 2. OpenAI failure does NOT break WhatsApp or manual customer/khata operations
-    aiShouldFail = true
-    const [chatFallback, waStillOk, manualTx] = await Promise.all([
-      origFetch(`${srv.baseUrl}/api/ai/chatbot`, {
+    const [chatFallback, manualCredit] = await Promise.all([
+      fetch(`${srv.baseUrl}/api/ai/chatbot`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ question: 'Shahmeer ka balance kitna hai?' }),
       }),
-      origFetch(`${srv.baseUrl}/api/whatsapp/send-reminder`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ customer_id: 2 }),
-      }),
-      origFetch(`${srv.baseUrl}/api/transactions`, {
+      fetch(`${srv.baseUrl}/api/transactions`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1667,50 +1447,20 @@ test('OpenAI and UltraMsg isolation: concurrent execution, OpenAI failure isolat
           description: 'Manual entry during AI outage',
           entry_source: 'manual',
           confirmation_status: 'confirmed',
-          send_whatsapp: false,
         }),
       }),
     ])
     assert.equal(chatFallback.status, 200)
     assert.equal((await chatFallback.json()).mode, 'deterministic_db_fallback')
-    assert.equal(waStillOk.status, 200)
-    assert.equal((await waStillOk.json()).status, 'submitted')
-    assert.equal(manualTx.status, 201)
-    assert.equal((await manualTx.json()).updated_balance, 2180)
+    assert.equal(manualCredit.status, 201)
+    const saved = await manualCredit.json()
+    assert.equal(saved.updated_balance, 2180)
+    assert.equal('whatsapp_status' in saved, false)
 
-    // 3. UltraMsg failure does NOT break manual khata save or AI operations
-    aiShouldFail = false
-    waShouldFail = true
-    const txDuringWaOutage = await origFetch(`${srv.baseUrl}/api/transactions`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        customer_id: 1,
-        tx_type: 'payment',
-        amount: 180,
-        description: 'Manual payment during WA outage',
-        entry_source: 'manual',
-        confirmation_status: 'confirmed',
-        send_whatsapp: true,
-      }),
-    })
-    assert.equal(txDuringWaOutage.status, 201)
-    const txOut = await txDuringWaOutage.json()
-    assert.equal(txOut.updated_balance, 2000)
-    assert.equal(txOut.whatsapp_status, 'failed')
-
-    const aiDuringWaOutage = await origFetch(`${srv.baseUrl}/api/ai/chatbot`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ question: 'Aaj kitna udhaar diya?' }),
-    })
-    assert.equal(aiDuringWaOutage.status, 200)
+    const dash = await (await fetch(`${srv.baseUrl}/api/dashboard/summary`)).json()
+    assert.equal('whatsapp_summary' in dash, false)
   } finally {
-    globalThis.fetch = origFetch
     setOpenAIClientFactory(null)
-    process.env.ULTRAMSG_INSTANCE_ID = prevInst ?? ''
-    process.env.ULTRAMSG_TOKEN = prevTok ?? ''
-    process.env.ULTRAMSG_BASE_URL = prevUrl ?? ''
     process.env.OPENAI_API_KEY = prevOpenAI ?? ''
     await srv.close()
   }

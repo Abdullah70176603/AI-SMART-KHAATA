@@ -6,7 +6,6 @@ import DashboardView from './components/DashboardView'
 import CustomersView from './components/CustomersView'
 import TransactionsView from './components/TransactionsView'
 import AIHubView from './components/AIHubView'
-import WhatsAppView from './components/WhatsAppView'
 import MLAnalyticsView from './components/MLAnalyticsView'
 import TransactionModal from './components/TransactionModal'
 
@@ -79,7 +78,6 @@ export default function App() {
             { id: 'customers', label: 'Customers' },
             { id: 'transactions', label: 'Ledger' },
             { id: 'ai', label: 'AI Studio' },
-            { id: 'whatsapp', label: 'WhatsApp' },
             { id: 'ml', label: 'ML Insights' },
           ].map((tab) => (
             <button
@@ -148,8 +146,6 @@ export default function App() {
             {activeTab === 'ai' && (
               <AIHubView customers={customers} health={health} onRefresh={fetchAll} />
             )}
-
-            {activeTab === 'whatsapp' && <WhatsAppView onRefreshGlobal={fetchAll} />}
 
             {activeTab === 'ml' && <MLAnalyticsView />}
           </div>

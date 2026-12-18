@@ -4,7 +4,6 @@ import {
   ArrowUpRight,
   ArrowDownLeft,
   AlertTriangle,
-  MessageSquare,
   Sparkles,
   CalendarDays,
   ShieldAlert,
@@ -42,7 +41,6 @@ export default function DashboardView({
     )
   }
 
-  const wa = summary.whatsapp_summary || {}
   const gridStroke = isDark ? '#334155' : '#E2E8F0'
   const axisStroke = isDark ? '#CBD5E1' : '#64748B'
 
@@ -65,7 +63,7 @@ export default function DashboardView({
             AL JANNAT STORE CREDIT OVERVIEW
           </h1>
           <p className="text-blue-100 text-xs sm:text-sm mt-1.5 max-w-2xl">
-            Deterministic Udhaar &amp; payment tracking with AI voice/receipt entry, UltraMsg WhatsApp alerts, and credit risk intelligence.
+            Deterministic Udhaar &amp; payment tracking with AI voice/receipt entry and credit risk intelligence.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2.5">
@@ -260,7 +258,7 @@ export default function DashboardView({
         </div>
       </section>
 
-      {/* Bottom Row: Recent Transactions + AI & WhatsApp Summaries */}
+      {/* Bottom Row: Recent Transactions + AI Business Insights */}
       <section className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         <div className="saas-card p-6 lg:col-span-2 min-w-0">
           <div className="flex items-center justify-between mb-4">
@@ -324,10 +322,10 @@ export default function DashboardView({
           </div>
         </div>
 
-        {/* AI + WhatsApp Summary */}
-        <div className="space-y-4">
-          <div className="saas-card p-5">
-            <div className="flex items-center justify-between mb-2">
+        {/* AI Business Insights */}
+        <div className="saas-card p-6 flex flex-col justify-between">
+          <div>
+            <div className="flex items-center justify-between mb-3">
               <div className="flex items-center gap-2">
                 <Sparkles className="w-4 h-4 text-[var(--accent-primary)]" />
                 <h3 className="text-sm font-bold text-[var(--text-main)]">AI Business Insights</h3>
@@ -347,51 +345,15 @@ export default function DashboardView({
                 )} collected. ${summary.customers_near_limit_count} customer(s) are near or above credit limits.`}
             </p>
           </div>
-
-          <div className="saas-card p-5">
-            <div className="flex items-center justify-between mb-3">
-              <div className="flex items-center gap-2">
-                <MessageSquare className="w-4 h-4 text-[var(--accent-primary)]" />
-                <h3 className="text-sm font-bold text-[var(--text-main)]">WhatsApp (UltraMsg)</h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => onNavigate('whatsapp')}
-                className="text-xs text-[var(--accent-primary)] hover:underline font-semibold"
-              >
-                Manage
-              </button>
-            </div>
-            <div className="grid grid-cols-2 gap-2.5 text-xs">
-              <div className="saas-panel p-2.5">
-                <span className="text-[var(--text-secondary)] block">Submitted</span>
-                <span className="text-base font-bold text-[var(--text-main)]">
-                  {wa.submitted_messages || 0}
-                </span>
-              </div>
-              <div className="saas-panel p-2.5">
-                <span className="text-[var(--text-secondary)] block">Delivered</span>
-                <span className="text-base font-bold" style={{ color: 'var(--success-text)' }}>
-                  {wa.delivered_messages || 0}
-                </span>
-              </div>
-              <div className="saas-panel p-2.5">
-                <span className="text-[var(--text-secondary)] block">Failed</span>
-                <span className="text-base font-bold" style={{ color: 'var(--danger-text)' }}>
-                  {wa.failed_messages || 0}
-                </span>
-              </div>
-              <div className="saas-panel p-2.5">
-                <span className="text-[var(--text-secondary)] block">Status</span>
-                <span className="text-xs font-bold text-[var(--accent-primary)]">
-                  {wa.pause_all_automated
-                    ? 'Paused'
-                    : wa.ultramsg_configured
-                    ? 'Ready'
-                    : 'Not Configured'}
-                </span>
-              </div>
-            </div>
+          <div className="mt-4 pt-4 border-t border-[var(--border-color)] flex items-center justify-between gap-2 text-xs">
+            <span className="text-[var(--text-secondary)]">Need instant voice/text entry?</span>
+            <button
+              type="button"
+              onClick={() => onNavigate('ai')}
+              className="font-semibold text-[var(--accent-primary)] hover:underline"
+            >
+              Launch AI Studio
+            </button>
           </div>
         </div>
       </section>

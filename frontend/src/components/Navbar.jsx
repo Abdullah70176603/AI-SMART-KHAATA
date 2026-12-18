@@ -4,7 +4,6 @@ import {
   Users,
   ReceiptText,
   Sparkles,
-  MessageSquare,
   BrainCircuit,
   Plus,
   Sun,
@@ -22,7 +21,6 @@ export const NAV_TABS = [
   { id: 'customers', label: 'Customers', icon: Users },
   { id: 'transactions', label: 'Ledger', icon: ReceiptText },
   { id: 'ai', label: 'AI Studio', icon: Sparkles },
-  { id: 'whatsapp', label: 'WhatsApp', icon: MessageSquare },
   { id: 'ml', label: 'ML Insights', icon: BrainCircuit },
 ]
 
@@ -109,18 +107,6 @@ export default function Navbar({
             ) : (
               <span className="inline-flex items-center gap-1 font-semibold text-[var(--warn-text)]">
                 <AlertTriangle className="w-3.5 h-3.5" /> Key Needed
-              </span>
-            )}
-          </div>
-          <div className="flex items-center justify-between text-[var(--text-secondary)]">
-            <span>UltraMsg WA</span>
-            {health?.ultramsg_configured ? (
-              <span className="inline-flex items-center gap-1 font-semibold text-[var(--success-text)]">
-                <CheckCircle2 className="w-3.5 h-3.5" /> Ready
-              </span>
-            ) : (
-              <span className="inline-flex items-center gap-1 font-semibold text-[var(--warn-text)]">
-                <AlertTriangle className="w-3.5 h-3.5" /> Setup
               </span>
             )}
           </div>

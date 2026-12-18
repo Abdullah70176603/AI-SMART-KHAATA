@@ -18,7 +18,6 @@ export default function TransactionModal({
   const [amount, setAmount] = useState('')
   const [description, setDescription] = useState('')
   const [paymentMethod, setPaymentMethod] = useState('cash')
-  const [sendWhatsapp, setSendWhatsapp] = useState(true)
   const [error, setError] = useState('')
   const [submitting, setSubmitting] = useState(false)
 
@@ -29,7 +28,6 @@ export default function TransactionModal({
       setAmount('')
       setDescription('')
       setPaymentMethod('cash')
-      setSendWhatsapp(true)
       setError('')
     }
   }, [isOpen, initialType, initialCustomerId, customers])
@@ -55,7 +53,6 @@ export default function TransactionModal({
         entry_source: 'manual',
         confirmation_status: 'confirmed',
         payment_method: paymentMethod,
-        send_whatsapp: sendWhatsapp,
       })
       await onSuccess()
       onClose()
@@ -182,30 +179,8 @@ export default function TransactionModal({
                   {formatPKR(selectedCust.current_balance)}
                 </span>
               </div>
-              <div className="flex justify-between mt-1">
-                <span className="text-[var(--text-secondary)]">WhatsApp Consent:</span>
-                <span
-                  className="font-semibold"
-                  style={{
-                    color: selectedCust.whatsapp_consent
-                      ? 'var(--success-text)'
-                      : 'var(--text-secondary)',
-                  }}
-                >
-                  {selectedCust.whatsapp_consent ? 'Opted In' : 'Not Opted In'}
-                </span>
-              </div>
             </div>
           )}
-
-          <label className="flex items-center gap-2 text-[var(--text-main)] cursor-pointer pt-1">
-            <input
-              type="checkbox"
-              checked={sendWhatsapp}
-              onChange={(e) => setSendWhatsapp(e.target.checked)}
-            />
-            <span>Trigger WhatsApp notification (if customer consented &amp; UltraMsg configured)</span>
-          </label>
 
           <div className="flex justify-end gap-2 pt-3">
             <button type="button" onClick={onClose} className="btn-secondary px-4 py-2 rounded-full">

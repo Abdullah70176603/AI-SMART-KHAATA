@@ -32,18 +32,15 @@ export default function CustomersView({
   const [form, setForm] = useState({
     full_name: '',
     phone_number: '',
-    whatsapp_number: '',
     address: '',
     credit_limit: '20000',
-    whatsapp_consent: true,
     reminder_enabled: true,
   })
 
   const filtered = customers.filter(
     (c) =>
       c.full_name.toLowerCase().includes(search.toLowerCase()) ||
-      c.phone_number.includes(search) ||
-      c.whatsapp_number.includes(search),
+      c.phone_number.includes(search),
   )
 
   const openAdd = () => {
@@ -52,10 +49,8 @@ export default function CustomersView({
     setForm({
       full_name: '',
       phone_number: '',
-      whatsapp_number: '',
       address: '',
       credit_limit: '20000',
-      whatsapp_consent: true,
       reminder_enabled: true,
     })
     setShowModal(true)
@@ -67,10 +62,8 @@ export default function CustomersView({
     setForm({
       full_name: cust.full_name,
       phone_number: cust.phone_number,
-      whatsapp_number: cust.whatsapp_number,
       address: cust.address || '',
       credit_limit: String(cust.credit_limit),
-      whatsapp_consent: cust.whatsapp_consent,
       reminder_enabled: cust.reminder_enabled,
     })
     setShowModal(true)
@@ -109,7 +102,6 @@ export default function CustomersView({
         ...form,
         full_name: cleanName,
         credit_limit: Number(form.credit_limit),
-        whatsapp_number: form.whatsapp_number.trim() || form.phone_number.trim(),
       }
       let savedCustomer
       if (editing) {
@@ -150,7 +142,7 @@ export default function CustomersView({
         <div>
           <h1 className="text-2xl font-extrabold text-[var(--text-main)]">Customer Directory</h1>
           <p className="text-xs text-[var(--text-secondary)]">
-            Manage Khata accounts, credit limits, WhatsApp consent &amp; balances
+            Manage Khata accounts, credit limits &amp; balances
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-3">
@@ -306,21 +298,7 @@ export default function CustomersView({
                   />
                 </div>
 
-                <div className="mt-3 pt-3 border-t border-[var(--border-color)] flex items-center justify-between text-[11px]">
-                  <span
-                    className="inline-flex items-center gap-1 font-medium"
-                    style={{
-                      color: c.whatsapp_consent ? 'var(--success-text)' : 'var(--text-secondary)',
-                    }}
-                  >
-                    {c.whatsapp_consent ? (
-                      <>
-                        <CheckCircle2 className="w-3.5 h-3.5" /> WhatsApp Opt-In
-                      </>
-                    ) : (
-                      'No WA Consent'
-                    )}
-                  </span>
+                <div className="mt-3 pt-3 border-t border-[var(--border-color)] flex items-center justify-end text-[11px]">
                   <button
                     type="button"
                     onClick={(e) => {
@@ -509,30 +487,17 @@ export default function CustomersView({
                   placeholder="e.g., Muhammad Hamza"
                 />
               </div>
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-[var(--text-main)] font-semibold mb-1">
-                    Phone Number *
-                  </label>
-                  <input
-                    required
-                    value={form.phone_number}
-                    onChange={(e) => setForm({ ...form, phone_number: e.target.value })}
-                    className="saas-input w-full rounded-xl px-3 py-2"
-                    placeholder="03001234567"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[var(--text-main)] font-semibold mb-1">
-                    WhatsApp Number
-                  </label>
-                  <input
-                    value={form.whatsapp_number}
-                    onChange={(e) => setForm({ ...form, whatsapp_number: e.target.value })}
-                    className="saas-input w-full rounded-xl px-3 py-2"
-                    placeholder="Same as phone"
-                  />
-                </div>
+              <div>
+                <label className="block text-[var(--text-main)] font-semibold mb-1">
+                  Phone Number *
+                </label>
+                <input
+                  required
+                  value={form.phone_number}
+                  onChange={(e) => setForm({ ...form, phone_number: e.target.value })}
+                  className="saas-input w-full rounded-xl px-3 py-2"
+                  placeholder="03001234567"
+                />
               </div>
               <div>
                 <label className="block text-[var(--text-main)] font-semibold mb-1">
@@ -559,15 +524,7 @@ export default function CustomersView({
                   placeholder="Shop / House / Street"
                 />
               </div>
-              <div className="flex items-center justify-between pt-2">
-                <label className="flex items-center gap-2 text-[var(--text-main)] cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={form.whatsapp_consent}
-                    onChange={(e) => setForm({ ...form, whatsapp_consent: e.target.checked })}
-                  />
-                  <span>WhatsApp Consent Opt-In</span>
-                </label>
+              <div className="flex items-center justify-end pt-2">
                 <label className="flex items-center gap-2 text-[var(--text-main)] cursor-pointer">
                   <input
                     type="checkbox"

@@ -9,7 +9,6 @@ import {
   serializeTransaction,
   serializeTransactionFromMap,
 } from '../services/ledgerService.js'
-import { triggerTransactionWhatsapp } from '../services/ultramsgService.js'
 
 export function registerTransactionRoutes(router, db) {
   router.get('/api/transactions', async (_req, ctx) => {
@@ -66,30 +65,11 @@ export function registerTransactionRoutes(router, db) {
 
   router.post('/api/transactions', async (req) => {
     const body = await parseJsonBody(req)
-    const { tx, sendWhatsapp } = await recordTransaction(db, body)
-    let waStatus = null
-    let waError = null
-    if (
-      sendWhatsapp &&
-      tx.confirmation_status === 'confirmed' &&
-      ['credit', 'payment'].includes(tx.tx_type)
-    ) {
-      try {
-        const waLog = await triggerTransactionWhatsapp(db, tx)
-        waStatus = waLog ? waLog.status : null
-        waError = waLog?.error_message || null
-      } catch (err) {
-        // Ledger write is already committed; WhatsApp failures must never fail the transaction response
-        waStatus = 'failed'
-        waError = String(err?.message || err).slice(0, 200)
-      }
-    }
+    const { tx } = await recordTransaction(db, body)
     const [out, totals] = await Promise.all([
       serializeTransaction(db, tx),
       computeCustomerTotals(db, tx.customer_id),
     ])
-    out.whatsapp_status = waStatus
-    if (waError) out.whatsapp_error = waError
     out.updated_balance = totals.current_balance
     return { status: 201, body: out }
   })
@@ -98,27 +78,12 @@ export function registerTransactionRoutes(router, db) {
     const txId = Number(ctx.params.tx_id)
     if (!Number.isInteger(txId) || txId <= 0) throw new HttpError(422, 'Invalid tx_id.')
     const paymentMethod = ctx.query.get('payment_method') || 'cash'
-    const sendWhatsapp = ctx.query.get('send_whatsapp') !== 'false'
 
     const tx = await confirmPendingTransaction(db, txId, paymentMethod)
-    let waStatus = null
-    let waError = null
-    if (sendWhatsapp && ['credit', 'payment'].includes(tx.tx_type)) {
-      try {
-        const waLog = await triggerTransactionWhatsapp(db, tx)
-        waStatus = waLog ? waLog.status : null
-        waError = waLog?.error_message || null
-      } catch (err) {
-        waStatus = 'failed'
-        waError = String(err?.message || err).slice(0, 200)
-      }
-    }
     const [out, totals] = await Promise.all([
       serializeTransaction(db, tx),
       computeCustomerTotals(db, tx.customer_id),
     ])
-    out.whatsapp_status = waStatus
-    if (waError) out.whatsapp_error = waError
     out.updated_balance = totals.current_balance
     return { status: 200, body: out }
   })

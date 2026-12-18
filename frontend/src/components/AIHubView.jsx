@@ -40,7 +40,6 @@ export default function AIHubView({ customers, health, onRefresh }) {
   const [draftType, setDraftType] = useState('credit')
   const [draftAmount, setDraftAmount] = useState('')
   const [draftDesc, setDraftDesc] = useState('')
-  const [sendWhatsapp, setSendWhatsapp] = useState(true)
   const [aiError, setAiError] = useState('')
   const [aiSuccess, setAiSuccess] = useState('')
   const [voiceBusy, setVoiceBusy] = useState(false)
@@ -171,7 +170,6 @@ export default function AIHubView({ customers, health, onRefresh }) {
         full_name: resData.customer_name_detected || '',
         phone_number: resData.phone_number_detected || '',
         credit_limit: '20000',
-        whatsapp_consent: true,
         existing_match: resData.matched_customer || null,
       })
       return
@@ -464,7 +462,6 @@ export default function AIHubView({ customers, health, onRefresh }) {
         full_name: cleanName,
         phone_number: cleanPhone,
         credit_limit: Number(addCustomerDraft.credit_limit || 20000),
-        whatsapp_consent: Boolean(addCustomerDraft.whatsapp_consent),
       })
       setAddCustomerDraft(null)
       setRecognizedText('')
@@ -482,7 +479,7 @@ export default function AIHubView({ customers, health, onRefresh }) {
     e.preventDefault()
     if (!pendingVoiceSession?.pending_session_token || savingDraft) return
     if (!newVoicePhone.trim()) {
-      setAiError('Please enter mobile / WhatsApp number.')
+      setAiError('Please enter mobile number.')
       return
     }
     setAiError('')
@@ -570,7 +567,6 @@ export default function AIHubView({ customers, health, onRefresh }) {
           entry_source: draft.source,
           confirmation_status: 'confirmed',
           idempotency_key: draft?.idempotency_key || undefined,
-          send_whatsapp: sendWhatsapp,
         },
         { timeout: 20000 },
       )
@@ -591,12 +587,8 @@ export default function AIHubView({ customers, health, onRefresh }) {
         saved?.updated_balance !== undefined && saved?.updated_balance !== null
           ? ` Updated balance: ${formatPKR(saved.updated_balance)}.`
           : ''
-      const waNote =
-        saved?.whatsapp_status === 'failed'
-          ? ' (WhatsApp notification unavailable — ledger saved safely.)'
-          : ''
       setAiSuccess(
-        `Saved ${typeLabel} of ${formatPKR(saved?.amount ?? amtNum)} for ${saved?.customer_name || 'customer'}!${balText}${waNote}`,
+        `Saved ${typeLabel} of ${formatPKR(saved?.amount ?? amtNum)} for ${saved?.customer_name || 'customer'}!${balText}`,
       )
       await onRefresh()
     } catch (err) {
@@ -937,7 +929,7 @@ export default function AIHubView({ customers, health, onRefresh }) {
 
               <div>
                 <label className="block text-[var(--text-main)] font-semibold mb-1">
-                  Mobile / WhatsApp Number *
+                  Mobile Number *
                 </label>
                 <input
                   autoFocus
@@ -1236,14 +1228,6 @@ export default function AIHubView({ customers, health, onRefresh }) {
                   className="saas-input w-full rounded-xl px-3 py-2"
                 />
               </div>
-              <label className="flex items-center gap-2 text-[var(--text-main)] cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={sendWhatsapp}
-                  onChange={(e) => setSendWhatsapp(e.target.checked)}
-                />
-                <span>Send UltraMsg WhatsApp confirmation if opted in</span>
-              </label>
               <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"

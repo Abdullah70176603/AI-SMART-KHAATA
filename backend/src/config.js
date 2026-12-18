@@ -35,11 +35,6 @@ export function loadRootEnv() {
 
 export function getSettings() {
   loadRootEnv()
-  const ULTRAMSG_INSTANCE_ID = (process.env.ULTRAMSG_INSTANCE_ID || '').trim()
-  const ULTRAMSG_TOKEN = (process.env.ULTRAMSG_TOKEN || '').trim()
-  const ULTRAMSG_BASE_URL = (process.env.ULTRAMSG_BASE_URL || 'https://api.ultramsg.com').trim()
-  const ULTRAMSG_WEBHOOK_SECRET = (process.env.ULTRAMSG_WEBHOOK_SECRET || '').trim()
-
   const OPENAI_API_KEY = (process.env.OPENAI_API_KEY || '').trim()
   const OPENAI_TEXT_MODEL = (process.env.OPENAI_TEXT_MODEL || 'gpt-4o-mini').trim()
   const OPENAI_VISION_MODEL = (process.env.OPENAI_VISION_MODEL || 'gpt-4o-mini').trim()
@@ -51,7 +46,6 @@ export function getSettings() {
     ? ''
     : 'http://localhost:5173,http://127.0.0.1:5173'
   const CORS_ORIGINS = (process.env.CORS_ORIGINS || defaultCors).trim()
-  const CRON_SECRET = (process.env.CRON_SECRET || '').trim()
   const PORT = Number(process.env.PORT || 8000)
 
   const corsSet = new Set(CORS_ORIGINS.split(',').map((s) => s.trim()).filter(Boolean))
@@ -61,10 +55,6 @@ export function getSettings() {
   }
 
   return {
-    ULTRAMSG_INSTANCE_ID,
-    ULTRAMSG_TOKEN,
-    ULTRAMSG_BASE_URL,
-    ULTRAMSG_WEBHOOK_SECRET,
     OPENAI_API_KEY,
     OPENAI_TEXT_MODEL,
     OPENAI_VISION_MODEL,
@@ -72,10 +62,8 @@ export function getSettings() {
     DATABASE_URL,
     APP_TIMEZONE,
     CORS_ORIGINS,
-    CRON_SECRET,
     PORT,
     cors_origin_list: [...corsSet],
-    ultramsg_configured: Boolean(ULTRAMSG_INSTANCE_ID && ULTRAMSG_TOKEN),
     openai_configured: Boolean(OPENAI_API_KEY),
   }
 }

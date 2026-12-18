@@ -140,7 +140,6 @@ export function serializeTransactionFromMap(tx, reversedByMap = null, customerNa
     reference_tx_id: tx.reference_tx_id ? Number(tx.reference_tx_id) : null,
     is_demo: Boolean(tx.is_demo),
     reversed_by_tx_id: reversedByMap ? reversedByMap.get(Number(tx.id)) ?? null : null,
-    whatsapp_status: tx.whatsapp_status ?? null,
   }
 }
 
@@ -264,7 +263,7 @@ export async function recordTransaction(db, rawBody) {
         `SELECT * FROM transactions WHERE idempotency_key = $1 LIMIT 1`,
         [payload.idempotency_key],
       )
-      if (idemRes.rows[0]) return { tx: idemRes.rows[0], sendWhatsapp: false }
+      if (idemRes.rows[0]) return { tx: idemRes.rows[0] }
     }
 
     const now = nowKarachiParts()
@@ -365,7 +364,7 @@ export async function recordTransaction(db, rawBody) {
       entry_source: tx.entry_source,
     })
 
-    return { tx, sendWhatsapp: payload.send_whatsapp }
+    return { tx }
   })
 }
 
@@ -452,7 +451,6 @@ export async function reverseTransaction(db, txId, rawBody) {
     reference_tx_id: Number(refTx.id),
     idempotency_key: payload.idempotency_key,
     is_demo: Boolean(refTx.is_demo),
-    send_whatsapp: false,
   })
   return tx
 }

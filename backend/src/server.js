@@ -1,7 +1,6 @@
 import { getSettings } from './config.js'
 import { closePool, createDbAdapter, ensureSchema } from './db.js'
 import { seedInitialData } from './services/ledgerService.js'
-import { startScheduler, stopScheduler } from './services/schedulerService.js'
 import { createAppServer } from './app.js'
 
 async function main() {
@@ -13,8 +12,6 @@ async function main() {
   await ensureSchema(db)
   await seedInitialData(db)
 
-  startScheduler(db)
-
   const server = createAppServer(db)
   const host = process.env.HOST || '0.0.0.0'
   const port = settings.PORT || 8000
@@ -24,7 +21,6 @@ async function main() {
   })
 
   const shutdown = async () => {
-    stopScheduler()
     server.close(async () => {
       await closePool()
       process.exit(0)

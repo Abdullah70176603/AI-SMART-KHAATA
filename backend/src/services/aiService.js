@@ -802,14 +802,20 @@ async function callOpenAISttDirect({ apiKey, audioBuffer, filename, mimeType, mo
   const textBody = await resp.text()
   if (!resp.ok) {
     let errMsg = `OpenAI STT HTTP ${resp.status}`
+    let errCode = null
+    let errType = null
     try {
       const parsed = JSON.parse(textBody)
+      errCode = parsed?.error?.code || null
+      errType = parsed?.error?.type || null
       if (parsed?.error?.message) errMsg = `${resp.status} ${parsed.error.message}`
     } catch {
       if (textBody) errMsg = `${resp.status} ${textBody.slice(0, 200)}`
     }
     const err = new Error(errMsg)
     err.status = resp.status
+    err.code = errCode
+    err.type = errType
     throw err
   }
   const parsed = JSON.parse(textBody || '{}')
@@ -885,10 +891,14 @@ async function runStt(db, audioBuffer, filename, outputLanguage = 'roman_urdu', 
           )
         }
         if (status === 429) {
-          throw new HttpError(
-            429,
-            'OpenAI STT rate limit or quota exceeded. Please retry shortly or use AI Text Entry.',
-          )
+          const code = String(primaryErr?.code || '').toLowerCase()
+          const detailMsg =
+            code === 'insufficient_quota'
+              ? 'OpenAI API quota/billing exceeded (insufficient_quota). Please add credits or replace OPENAI_API_KEY in Vercel environment variables.'
+              : code === 'rate_limit_exceeded'
+                ? 'OpenAI STT rate limit exceeded (rate_limit_exceeded). Please wait a moment and retry.'
+                : `OpenAI STT HTTP 429 (${code || 'rate_limit'}): ${String(primaryErr?.message || 'quota or rate limit exceeded').slice(0, 180)}`
+          throw new HttpError(429, detailMsg)
         }
         if (primaryErr?.name === 'TimeoutError' || primaryErr?.name === 'AbortError') {
           throw new HttpError(
@@ -1304,7 +1314,7 @@ export async function generateDailyBusinessReport(db) {
   }
   if (ctx.today_payments < ctx.today_credit) {
     suggestedActions.push(
-      "Today's credit exceeded payments received; send polite WhatsApp reminders to top balances.",
+      "Today's credit exceeded payments received; send polite reminders to top balances.",
     )
   }
   if (suggestedActions.length === 0) {
