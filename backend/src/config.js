@@ -47,9 +47,10 @@ export function getSettings() {
 
   const DATABASE_URL = (process.env.DATABASE_URL || '').trim()
   const APP_TIMEZONE = (process.env.APP_TIMEZONE || 'Asia/Karachi').trim()
-  const CORS_ORIGINS = (
-    process.env.CORS_ORIGINS || 'http://localhost:5173,http://127.0.0.1:5173'
-  ).trim()
+  const defaultCors = process.env.VERCEL
+    ? ''
+    : 'http://localhost:5173,http://127.0.0.1:5173'
+  const CORS_ORIGINS = (process.env.CORS_ORIGINS || defaultCors).trim()
   const CRON_SECRET = (process.env.CRON_SECRET || '').trim()
   const PORT = Number(process.env.PORT || 8000)
 

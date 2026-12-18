@@ -5,7 +5,7 @@ An AI-powered Khata / Udhaar credit management system built for **AL JANNAT Stor
 ## Architecture
 
 - **Frontend**: React + Vite + Tailwind CSS (`frontend/`), communicating via relative `/api/*` endpoints.
-- **Backend API**: Pure Node.js (`node:http`, `pg`, `openai` only — zero Express, zero Python/FastAPI) exposed locally via [server.js](backend/src/server.js) and on Vercel via catch-all serverless handler [api/[...route].js](api/%5B...route%5D.js).
+- **Backend API**: Pure Node.js (`node:http`, `pg`, `openai` only — zero Express, zero Python/FastAPI) exposed locally via [server.js](backend/src/server.js) and on Vercel via unified serverless router [api/index.js](api/index.js).
 - **Database**: Neon PostgreSQL (`DATABASE_URL` pooled connection string).
 - **Key Features**:
   - **Deterministic Ledger (`backend/src/services/ledgerService.js`)**: Integer paisa accounting (`Outstanding = Confirmed Credit - Confirmed Payments + Adjustments`), reversals, idempotency, 15s duplicate guard, and `audit_logs`.

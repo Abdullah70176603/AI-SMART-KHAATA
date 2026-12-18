@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
 import { createAppServer } from '../src/app.js'
-import { createVercelHandler } from '../../api/[...route].js'
+import { createVercelHandler } from '../../api/index.js'
 import { normalizePgConnectionString } from '../src/db.js'
 import { sanitizeError, topologicalSortTransactions } from '../migrate_pg_to_neon.js'
 import { seedInitialData } from '../src/services/ledgerService.js'
@@ -1249,7 +1249,7 @@ test('Vercel serverless catch-all handler: URL normalization, pre-parsed JSON re
   const baseUrl = `http://127.0.0.1:${port}`
 
   try {
-    // 1. /api and /health normalization
+    // 1. /api, /health, and Vercel rewrite ?__path=... normalization (multi-segment routes!)
     const h1 = await fetch(`${baseUrl}/api`)
     assert.equal(h1.status, 200)
     assert.equal((await h1.json()).status, 'ok')
@@ -1257,6 +1257,18 @@ test('Vercel serverless catch-all handler: URL normalization, pre-parsed JSON re
     const h2 = await fetch(`${baseUrl}/health`)
     assert.equal(h2.status, 200)
     assert.equal((await h2.json()).brand, 'AL JANNAT STORE')
+
+    const dashRewrite = await fetch(`${baseUrl}/api/index.js?__path=dashboard/summary`)
+    assert.equal(dashRewrite.status, 200)
+    assert.equal((await dashRewrite.json()).total_customers, 5)
+
+    const txRewrite = await fetch(`${baseUrl}/api/index.js?__path=transactions&limit=2`)
+    assert.equal(txRewrite.status, 200)
+    assert.equal((await txRewrite.json()).length, 2)
+
+    const nestedRewrite = await fetch(`${baseUrl}/api/index.js?__path=customers/1/transactions`)
+    assert.equal(nestedRewrite.status, 200)
+    assert.ok(Array.isArray(await nestedRewrite.json()))
 
     // 2. Same-host CORS on Vercel x-forwarded-host
     const corsRes = await fetch(`${baseUrl}/api/customers`, {

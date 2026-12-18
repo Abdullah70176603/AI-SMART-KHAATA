@@ -4,14 +4,18 @@
   "buildCommand": "npm --prefix frontend run build",
   "outputDirectory": "frontend/dist",
   "functions": {
-    "api/[...route].js": {
+    "api/index.js": {
       "maxDuration": 60
     }
   },
   "rewrites": [
     {
       "source": "/api",
-      "destination": "/api/health"
+      "destination": "/api/index.js?__path=health"
+    },
+    {
+      "source": "/api/(.*)",
+      "destination": "/api/index.js?__path=$1"
     },
     {
       "source": "/((?!api/).*)",
