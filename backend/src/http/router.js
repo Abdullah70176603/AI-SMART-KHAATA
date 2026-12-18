@@ -17,7 +17,15 @@ export function sendJson(res, statusCode, payload) {
 
 export function applyCors(req, res, allowedOrigins) {
   const origin = req.headers.origin
-  if (origin && (allowedOrigins.includes('*') || allowedOrigins.includes(origin))) {
+  const reqHost = req.headers['x-forwarded-host'] || req.headers.host || ''
+  const isSameHost =
+    Boolean(origin && reqHost) &&
+    (origin === `https://${reqHost}` || origin === `http://${reqHost}`)
+
+  if (
+    origin &&
+    (isSameHost || allowedOrigins.includes('*') || allowedOrigins.includes(origin))
+  ) {
     res.setHeader('Access-Control-Allow-Origin', origin)
     res.setHeader('Vary', 'Origin')
     res.setHeader('Access-Control-Allow-Credentials', 'true')

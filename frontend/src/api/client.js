@@ -1,7 +1,8 @@
 import axios from 'axios'
 
+// Unified Vercel deployment & Vite dev proxy both serve /api/* on the same origin
 const api = axios.create({
-  baseURL: import.meta.env.VITE_API_BASE_URL || '',
+  baseURL: '',
   timeout: 30000,
 })
 

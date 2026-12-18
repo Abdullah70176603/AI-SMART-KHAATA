@@ -50,7 +50,14 @@ export function getSettings() {
   const CORS_ORIGINS = (
     process.env.CORS_ORIGINS || 'http://localhost:5173,http://127.0.0.1:5173'
   ).trim()
+  const CRON_SECRET = (process.env.CRON_SECRET || '').trim()
   const PORT = Number(process.env.PORT || 8000)
+
+  const corsSet = new Set(CORS_ORIGINS.split(',').map((s) => s.trim()).filter(Boolean))
+  for (const hostKey of ['VERCEL_URL', 'VERCEL_BRANCH_URL', 'VERCEL_PROJECT_PRODUCTION_URL']) {
+    const h = (process.env[hostKey] || '').trim()
+    if (h) corsSet.add(h.startsWith('http') ? h : `https://${h}`)
+  }
 
   return {
     ULTRAMSG_INSTANCE_ID,
@@ -64,8 +71,9 @@ export function getSettings() {
     DATABASE_URL,
     APP_TIMEZONE,
     CORS_ORIGINS,
+    CRON_SECRET,
     PORT,
-    cors_origin_list: CORS_ORIGINS.split(',').map((s) => s.trim()).filter(Boolean),
+    cors_origin_list: [...corsSet],
     ultramsg_configured: Boolean(ULTRAMSG_INSTANCE_ID && ULTRAMSG_TOKEN),
     openai_configured: Boolean(OPENAI_API_KEY),
   }

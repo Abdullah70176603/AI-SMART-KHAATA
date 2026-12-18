@@ -1,6 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import http from 'node:http'
 import { createAppServer } from '../src/app.js'
+import { createVercelHandler } from '../../api/[...route].js'
 import { normalizePgConnectionString } from '../src/db.js'
 import { sanitizeError, topologicalSortTransactions } from '../migrate_pg_to_neon.js'
 import { seedInitialData } from '../src/services/ledgerService.js'
@@ -1224,4 +1226,74 @@ test('PG-to-Neon migration helpers sort self-referencing reversals and redact se
   )
   assert.equal(redacted.includes('supersecret'), false)
   assert.ok(redacted.includes('[REDACTED_POSTGRES_URL]'))
+})
+
+test('Vercel serverless catch-all handler: URL normalization, pre-parsed JSON req.body, CORS, and cron auth', async () => {
+  const prevCron = process.env.CRON_SECRET
+  process.env.CRON_SECRET = 'cron-secret-999'
+  const db = createInMemoryDb()
+  await seedInitialData(db)
+  const vercelHandler = createVercelHandler(db)
+
+  // Wrap vercelHandler to simulate Vercel pre-parsing JSON req.body before handler invocation
+  const server = http.createServer(async (req, res) => {
+    if (req.headers['x-simulate-preparsed'] === '1') {
+      const chunks = []
+      for await (const c of req) chunks.push(c)
+      req.body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {}
+    }
+    return vercelHandler(req, res)
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const { port } = server.address()
+  const baseUrl = `http://127.0.0.1:${port}`
+
+  try {
+    // 1. /api and /health normalization
+    const h1 = await fetch(`${baseUrl}/api`)
+    assert.equal(h1.status, 200)
+    assert.equal((await h1.json()).status, 'ok')
+
+    const h2 = await fetch(`${baseUrl}/health`)
+    assert.equal(h2.status, 200)
+    assert.equal((await h2.json()).brand, 'AL JANNAT STORE')
+
+    // 2. Same-host CORS on Vercel x-forwarded-host
+    const corsRes = await fetch(`${baseUrl}/api/customers`, {
+      method: 'OPTIONS',
+      headers: {
+        Origin: 'https://ai-smart-khaata.vercel.app',
+        'X-Forwarded-Host': 'ai-smart-khaata.vercel.app',
+      },
+    })
+    assert.equal(corsRes.status, 204)
+    assert.equal(
+      corsRes.headers.get('access-control-allow-origin'),
+      'https://ai-smart-khaata.vercel.app',
+    )
+
+    // 3. Pre-parsed req.body POST /api/customers
+    const postRes = await fetch(`${baseUrl}/api/customers`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-simulate-preparsed': '1',
+      },
+      body: JSON.stringify({ full_name: 'Zain Vercel', phone_number: '03017776655' }),
+    })
+    assert.equal(postRes.status, 201)
+    assert.equal((await postRes.json()).full_name, 'Zain Vercel')
+
+    // 4. Cron secret authorization
+    const unauth = await fetch(`${baseUrl}/api/cron/reminders`)
+    assert.equal(unauth.status, 401)
+    const authOk = await fetch(`${baseUrl}/api/cron/reminders`, {
+      headers: { Authorization: 'Bearer cron-secret-999' },
+    })
+    assert.equal(authOk.status, 200)
+    assert.equal((await authOk.json()).paused, false)
+  } finally {
+    process.env.CRON_SECRET = prevCron ?? ''
+    await new Promise((resolve) => server.close(resolve))
+  }
 })

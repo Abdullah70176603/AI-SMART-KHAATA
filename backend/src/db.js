@@ -6,7 +6,7 @@ const { Pool, types } = pg
 // Parse PostgreSQL DATE (OID 1082) as 'YYYY-MM-DD' string to avoid timezone shifting
 types.setTypeParser(1082, (val) => val)
 
-let _pool = null
+let _pool = globalThis.__aljannatPgPool || null
 
 export function normalizePgConnectionString(rawUrl) {
   const url = (rawUrl || '').trim()
@@ -30,12 +30,13 @@ export function getPool(overrideUrl = null) {
     connStr.includes('localhost') ||
     connStr.includes('127.0.0.1') ||
     connStr.includes('sslmode=disable')
+  const isServerless = Boolean(process.env.VERCEL)
 
   const pool = new Pool({
     connectionString: connStr,
     ssl: isLocal ? false : { rejectUnauthorized: false },
-    max: 10,
-    idleTimeoutMillis: 30000,
+    max: isServerless ? 3 : 10,
+    idleTimeoutMillis: isServerless ? 10000 : 30000,
     connectionTimeoutMillis: 15000,
   })
   pool.on('error', (err) => {
@@ -45,7 +46,10 @@ export function getPool(overrideUrl = null) {
     )
     console.error('[PostgreSQL Pool Warning]', safeMsg)
   })
-  if (!overrideUrl) _pool = pool
+  if (!overrideUrl) {
+    _pool = pool
+    globalThis.__aljannatPgPool = pool
+  }
   return pool
 }
 

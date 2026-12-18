@@ -8,7 +8,7 @@ import { registerMlRoutes } from './routes/ml.js'
 import { registerTransactionRoutes } from './routes/transactions.js'
 import { registerWhatsappRoutes } from './routes/whatsapp.js'
 
-export function createAppServer(db) {
+export function createRequestHandler(db) {
   const router = new PureRouter()
 
   router.get('/', async () => ({
@@ -29,6 +29,7 @@ export function createAppServer(db) {
         brand: 'AL JANNAT STORE',
         timezone: s.APP_TIMEZONE,
         currency: 'PKR (Rs.)',
+        database_configured: Boolean(s.DATABASE_URL),
         openai_configured: s.openai_configured,
         ultramsg_configured: s.ultramsg_configured,
       },
@@ -42,7 +43,7 @@ export function createAppServer(db) {
   registerAiRoutes(router, db)
   registerMlRoutes(router, db)
 
-  return http.createServer(async (req, res) => {
+  return async (req, res) => {
     const settings = getSettings()
     applyCors(req, res, settings.cors_origin_list)
 
@@ -68,9 +69,17 @@ export function createAppServer(db) {
       if (err instanceof HttpError) {
         sendJson(res, err.status, { detail: err.detail })
       } else {
-        console.error('[Server Error]', err?.message || err)
+        const safeMsg = String(err?.message || err || 'Internal error').replace(
+          /postgres(?:ql)?(?:\+psycopg\d?)?:\/\/\S+/gi,
+          'postgresql://[REDACTED]',
+        )
+        console.error('[Server Error]', safeMsg)
         sendJson(res, 500, { detail: 'Internal Server Error' })
       }
     }
-  })
+  }
+}
+
+export function createAppServer(db) {
+  return http.createServer(createRequestHandler(db))
 }

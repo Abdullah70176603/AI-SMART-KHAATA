@@ -206,4 +206,44 @@ export function registerWhatsappRoutes(router, db) {
       },
     }
   })
+
+  // Vercel Cron trigger for monthly (1st of month) and optional daily reminders
+  router.get('/api/cron/reminders', async (req) => {
+    const settings = getSettings()
+    if (settings.CRON_SECRET) {
+      const auth = String(req.headers.authorization || '')
+      if (auth !== `Bearer ${settings.CRON_SECRET}`) {
+        throw new HttpError(401, 'Unauthorized cron invocation.')
+      }
+    }
+
+    const setting = await getOrCreateSettings(db)
+    if (setting.pause_all_automated) {
+      return { status: 200, body: { paused: true, monthly: null, daily: null } }
+    }
+
+    const now = nowKarachiParts()
+    let monthly = null
+    let daily = null
+
+    if (
+      setting.monthly_reminder_enabled &&
+      now.dayOfMonth === Number(setting.monthly_reminder_day || 1)
+    ) {
+      monthly = await sendBulkReminders(db, 'monthly_reminder', true)
+    }
+    if (setting.daily_reminder_enabled) {
+      daily = await sendBulkReminders(db, 'daily_reminder', true)
+    }
+
+    return {
+      status: 200,
+      body: {
+        paused: false,
+        date_karachi: now.dateStr,
+        monthly,
+        daily,
+      },
+    }
+  })
 }

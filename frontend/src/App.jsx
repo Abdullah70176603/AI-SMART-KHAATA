@@ -41,7 +41,7 @@ export default function App() {
         return cRes.data.find((c) => c.id === prev.id) || null
       })
     } catch {
-      setBackendError('Unable to reach backend API. Ensure FastAPI server is running.')
+      setBackendError('Unable to reach backend API. Ensure Node.js backend is running.')
     }
   }, [])
 

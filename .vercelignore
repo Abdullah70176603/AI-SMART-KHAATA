@@ -1,0 +1,35 @@
+# Local secrets & Neon CLI state
+.env
+.env.*
+!.env.example
+.neon
+neon.ts
+
+# Legacy Python / FastAPI / local venv (excluded from Vercel deployment)
+backend/.venv
+backend/.pytest_cache
+backend/__pycache__
+backend/app
+backend/ml_artifacts
+backend/tests
+backend/requirements.txt
+backend/pytest.ini
+backend/migrate_sqlite_to_postgres.py
+backend/migrate_pg_to_neon.js
+backend/verify_postgres.js
+backend/run_migration.ps1
+backend/node_modules
+
+# SQLite databases & backups
+*.db
+*.db-shm
+*.db-wal
+*.db-journal
+*.sqlite
+*.sqlite3
+
+# Local frontend build caches (rebuilt by Vercel)
+frontend/node_modules
+frontend/dist
+frontend/.vercel
+.vercel
