@@ -3,6 +3,11 @@ import assert from 'node:assert/strict'
 import http from 'node:http'
 import { createAppServer } from '../src/app.js'
 import { createVercelHandler } from '../../api/index.js'
+import {
+  getSpeechRecognitionLang,
+  processVoiceWithFallback,
+  shouldFallbackToBrowserSpeech,
+} from '../../frontend/src/utils/voiceFallback.js'
 import { normalizePgConnectionString } from '../src/db.js'
 import { sanitizeError, topologicalSortTransactions } from '../migrate_pg_to_neon.js'
 import { seedInitialData } from '../src/services/ledgerService.js'
@@ -1372,6 +1377,184 @@ test('Direct OpenAI STT fetch returns fast clear errors (missing key 503, auth 5
     fd3.append('file', new Blob([Buffer.alloc(300, 1)], { type: 'audio/webm' }), 'timeout.webm')
     const toErr = await origFetch(`${srv.baseUrl}/api/ai/transcribe-voice`, { method: 'POST', body: fd3 })
     assert.equal(toErr.status, 504)
+  } finally {
+    globalThis.fetch = origFetch
+    process.env.OPENAI_API_KEY = prevOpenAI ?? ''
+    await srv.close()
+  }
+})
+
+test('Complete voice-to-database pipeline: OpenAI 429 fallback to Browser Speech, credit/payment writes, idempotency, and all 8 command intents', async () => {
+  assert.equal(getSpeechRecognitionLang('urdu'), 'ur-PK')
+  assert.equal(getSpeechRecognitionLang('english'), 'en-PK')
+  assert.equal(getSpeechRecognitionLang('roman_urdu'), 'en-PK')
+  assert.equal(shouldFallbackToBrowserSpeech({ response: { status: 429 } }), true)
+  assert.equal(shouldFallbackToBrowserSpeech({ response: { status: 503 } }), true)
+  assert.equal(shouldFallbackToBrowserSpeech({ response: { status: 504 } }), true)
+  assert.equal(shouldFallbackToBrowserSpeech({ code: 'ECONNABORTED' }), true)
+  assert.equal(shouldFallbackToBrowserSpeech({ response: { status: 400 } }), false)
+
+  const prevOpenAI = process.env.OPENAI_API_KEY
+  const origFetch = globalThis.fetch
+  process.env.OPENAI_API_KEY = 'sk-quota-exceeded'
+  globalThis.fetch = async (url, opts) => {
+    if (String(url) === 'https://api.openai.com/v1/audio/transcriptions') {
+      return new Response(JSON.stringify({ error: { message: 'Quota exceeded' } }), { status: 429 })
+    }
+    return origFetch(url, opts)
+  }
+
+  const srv = await startTestServer()
+  try {
+    const uploadStt = async (blob, fname, lang) => {
+      const fd = new FormData()
+      fd.append('file', blob, fname)
+      fd.append('output_language', lang)
+      const r = await origFetch(`${srv.baseUrl}/api/ai/transcribe-voice`, { method: 'POST', body: fd })
+      const data = await r.json()
+      if (!r.ok) {
+        const err = new Error(data.detail || `HTTP ${r.status}`)
+        err.response = { status: r.status, data }
+        throw err
+      }
+      return data
+    }
+    const parseText = async (cmd, lang) => {
+      const r = await origFetch(`${srv.baseUrl}/api/ai/parse-text`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ command: cmd, output_language: lang, source: 'voice' }),
+      })
+      return r.json()
+    }
+
+    // 1. Roman Urdu Credit via OpenAI 429 -> Browser Speech Fallback -> DB transaction + idempotency
+    const creditFlow = await processVoiceWithFallback({
+      audioBlob: new Blob([Buffer.alloc(300, 1)], { type: 'audio/webm' }),
+      voiceLanguage: 'roman_urdu',
+      browserTranscript: 'Shahmeer ke account mein 500 rupay udhaar add karo',
+      uploadStt,
+      parseText,
+    })
+    assert.equal(creditFlow.source, 'browser_speech_fallback')
+    assert.equal(creditFlow.draft.tx_type, 'credit')
+    assert.equal(creditFlow.draft.amount, 500)
+    assert.ok(creditFlow.draft.idempotency_key)
+
+    const saveCredit1 = await origFetch(`${srv.baseUrl}/api/transactions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        customer_id: creditFlow.draft.matched_customer.id,
+        tx_type: creditFlow.draft.tx_type,
+        amount: creditFlow.draft.amount,
+        description: creditFlow.draft.description,
+        entry_source: 'voice',
+        confirmation_status: 'confirmed',
+        idempotency_key: creditFlow.draft.idempotency_key,
+        send_whatsapp: false,
+      }),
+    })
+    assert.equal(saveCredit1.status, 201)
+    const txSaved = await saveCredit1.json()
+
+    // Retry same voice draft idempotency_key -> must NOT duplicate
+    const saveCreditDup = await origFetch(`${srv.baseUrl}/api/transactions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        customer_id: creditFlow.draft.matched_customer.id,
+        tx_type: creditFlow.draft.tx_type,
+        amount: creditFlow.draft.amount,
+        description: creditFlow.draft.description,
+        entry_source: 'voice',
+        confirmation_status: 'confirmed',
+        idempotency_key: creditFlow.draft.idempotency_key,
+        send_whatsapp: false,
+      }),
+    })
+    assert.equal((await saveCreditDup.json()).id, txSaved.id)
+
+    const shahmeerAfterCredit = await (
+      await origFetch(`${srv.baseUrl}/api/customers/${creditFlow.draft.matched_customer.id}`)
+    ).json()
+    assert.equal(shahmeerAfterCredit.current_balance, 2580) // 2080 + 500
+
+    // 2. English Payment via OpenAI 429 -> Browser Speech Fallback -> DB transaction
+    const payFlow = await processVoiceWithFallback({
+      audioBlob: new Blob([Buffer.alloc(300, 1)], { type: 'audio/webm' }),
+      voiceLanguage: 'english',
+      browserTranscript: 'Aqib paid 700 rupees',
+      uploadStt,
+      parseText,
+    })
+    assert.equal(payFlow.source, 'browser_speech_fallback')
+    assert.equal(payFlow.draft.tx_type, 'payment')
+    assert.equal(payFlow.draft.amount, 700)
+    assert.equal(payFlow.draft.matched_customer.full_name, 'Aqib')
+
+    const savePay = await origFetch(`${srv.baseUrl}/api/transactions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        customer_id: payFlow.draft.matched_customer.id,
+        tx_type: payFlow.draft.tx_type,
+        amount: payFlow.draft.amount,
+        description: payFlow.draft.description,
+        entry_source: 'voice',
+        confirmation_status: 'confirmed',
+        idempotency_key: payFlow.draft.idempotency_key,
+        send_whatsapp: false,
+      }),
+    })
+    assert.equal(savePay.status, 201)
+    const aqibAfterPay = await (
+      await origFetch(`${srv.baseUrl}/api/customers/${payFlow.draft.matched_customer.id}`)
+    ).json()
+    assert.equal(aqibAfterPay.current_balance, 5000) // 5700 - 700
+
+    // 3. Ambiguous command flags ambiguous=true and leaves tx_type=null
+    const ambig = await parseText('Shahmeer ke account mein 400 rupay', 'roman_urdu')
+    assert.equal(ambig.ambiguous, true)
+    assert.equal(ambig.tx_type, null)
+
+    // 4. Add customer command -> execute POST /api/customers
+    const addCust = await parseText('Add customer Tariq 03001112233', 'english')
+    assert.equal(addCust.intent, 'add_customer')
+    assert.equal(addCust.customer_name_detected, 'Tariq')
+    assert.equal(addCust.phone_number_detected, '03001112233')
+    const createdCust = await (
+      await origFetch(`${srv.baseUrl}/api/customers`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          full_name: addCust.customer_name_detected,
+          phone_number: addCust.phone_number_detected,
+        }),
+      })
+    ).json()
+    assert.equal(createdCust.full_name, 'Tariq')
+
+    // 5. Search customer, outstanding balances, search transactions, ledger report
+    const searchCust = await parseText('Search customer Shahmeer', 'english')
+    assert.equal(searchCust.intent, 'search_customer')
+    assert.ok(searchCust.action_data.customers.some((c) => c.full_name === 'Shahmeer'))
+
+    const outSum = await parseText('Show outstanding balances', 'english')
+    assert.equal(outSum.intent, 'outstanding_summary')
+    assert.ok(outSum.action_data.total_outstanding > 0)
+    assert.ok(outSum.action_data.customers.length >= 4)
+
+    const searchTx = await parseText('Show recent payment transactions', 'english')
+    assert.equal(searchTx.intent, 'search_transactions')
+    assert.equal(searchTx.action_data.tx_type, 'payment')
+    assert.ok(searchTx.action_data.transactions.length >= 1)
+
+    const ledgerRes = await parseText('Generate ledger Shahmeer', 'english')
+    assert.equal(ledgerRes.intent, 'ledger_report')
+    assert.equal(ledgerRes.action_data.scope, 'customer')
+    assert.equal(ledgerRes.action_data.customer.current_balance, 2580)
+    assert.ok(ledgerRes.action_data.transactions.length >= 5)
   } finally {
     globalThis.fetch = origFetch
     process.env.OPENAI_API_KEY = prevOpenAI ?? ''

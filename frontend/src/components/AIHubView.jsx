@@ -14,6 +14,7 @@ import {
 } from 'lucide-react'
 import api, { formatApiError } from '../api/client'
 import { formatPKR } from '../utils/format'
+import { getSpeechRecognitionLang, processVoiceWithFallback } from '../utils/voiceFallback'
 import CustomerCombobox from './CustomerCombobox'
 
 const SAMPLE_PROMPTS = [
@@ -42,13 +43,19 @@ export default function AIHubView({ customers, health, onRefresh }) {
   const [sendWhatsapp, setSendWhatsapp] = useState(true)
   const [aiError, setAiError] = useState('')
   const [aiSuccess, setAiSuccess] = useState('')
-  const [aiBusy, setAiBusy] = useState(false)
+  const [voiceBusy, setVoiceBusy] = useState(false)
+  const [textBusy, setTextBusy] = useState(false)
+  const [receiptBusy, setReceiptBusy] = useState(false)
+  const [savingDraft, setSavingDraft] = useState(false)
   const [balanceReply, setBalanceReply] = useState(null)
+  const [actionResult, setActionResult] = useState(null)
+  const [addCustomerDraft, setAddCustomerDraft] = useState(null)
 
-  // Voice recording & fast incremental pipeline
+  // Voice recording & fast incremental pipeline (OpenAI primary + Browser Speech fallback)
   const [recording, setRecording] = useState(false)
   const [recordingSeconds, setRecordingSeconds] = useState(0)
   const [processingStage, setProcessingStage] = useState('')
+  const [sttNotice, setSttNotice] = useState('')
   const [voiceLanguage, setVoiceLanguage] = useState('roman_urdu')
   const [recognizedText, setRecognizedText] = useState('')
   const [liveInterimText, setLiveInterimText] = useState('')
@@ -56,6 +63,8 @@ export default function AIHubView({ customers, health, onRefresh }) {
   const mediaRecorderRef = useRef(null)
   const micStreamRef = useRef(null)
   const speechRecRef = useRef(null)
+  const speechFinalRef = useRef('')
+  const speechInterimRef = useRef('')
   const timerRef = useRef(null)
   const chunksRef = useRef([])
   const inFlightVoiceRef = useRef(false)
@@ -121,6 +130,9 @@ export default function AIHubView({ customers, health, onRefresh }) {
   const [reportLoading, setReportLoading] = useState(false)
 
   const populateDraft = (resData, source) => {
+    setActionResult(null)
+    setAddCustomerDraft(null)
+
     if (resData.intent === 'balance_query') {
       const cust = resData.matched_customer
       setBalanceReply(
@@ -136,6 +148,35 @@ export default function AIHubView({ customers, health, onRefresh }) {
     }
     setBalanceReply(null)
 
+    if (['outstanding_summary', 'search_customer', 'search_transactions', 'ledger_report'].includes(resData.intent)) {
+      setPendingVoiceSession(null)
+      setDraft(null)
+      setActionResult(resData)
+      setAiSuccess(
+        resData.intent === 'outstanding_summary'
+          ? 'Loaded live outstanding balances from Neon database.'
+          : resData.intent === 'search_customer'
+          ? `Found ${resData.action_data?.count ?? 0} matching customer(s).`
+          : resData.intent === 'search_transactions'
+          ? `Found ${resData.action_data?.count ?? 0} matching transaction(s).`
+          : 'Generated live customer ledger report.',
+      )
+      return
+    }
+
+    if (resData.intent === 'add_customer') {
+      setPendingVoiceSession(null)
+      setDraft(null)
+      setAddCustomerDraft({
+        full_name: resData.customer_name_detected || '',
+        phone_number: resData.phone_number_detected || '',
+        credit_limit: '20000',
+        whatsapp_consent: true,
+        existing_match: resData.matched_customer || null,
+      })
+      return
+    }
+
     if (source === 'voice' && resData.new_customer_required && resData.pending_session_token) {
       setPendingVoiceSession({ ...resData, source })
       setNewVoicePhone('')
@@ -144,9 +185,13 @@ export default function AIHubView({ customers, health, onRefresh }) {
     }
 
     setPendingVoiceSession(null)
-    setDraft({ ...resData, source })
+    setDraft({
+      ...resData,
+      source,
+      idempotency_key: resData.idempotency_key || `voice-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    })
     setDraftCustomerId(resData.matched_customer?.id ? String(resData.matched_customer.id) : '')
-    setDraftType(resData.tx_type || 'credit')
+    setDraftType(resData.ambiguous ? '' : resData.tx_type || 'credit')
     setDraftAmount(resData.amount || resData.total_amount ? String(resData.amount || resData.total_amount) : '')
     setDraftDesc(resData.description || '')
   }
@@ -161,74 +206,76 @@ export default function AIHubView({ customers, health, onRefresh }) {
     return candidates.find((m) => typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(m))
   }
 
-  const processVoiceBlob = async (blob, filename = 'voice-entry.webm') => {
+  const processVoiceBlob = async (blob, filename = 'voice-entry.webm', browserTranscript = '') => {
     if (inFlightVoiceRef.current) return
-    if (!blob || blob.size < 100) {
+    const cleanBrowserText = String(browserTranscript || '').trim()
+    if ((!blob || blob.size < 100) && !cleanBrowserText) {
       setAiError('Recording was empty or too short. Please hold and speak clearly before stopping.')
       return
     }
     inFlightVoiceRef.current = true
     setAiError('')
     setAiSuccess('')
-    setAiBusy(true)
-    setProcessingStage('Uploading & transcribing speech...')
+    setSttNotice('')
+    setVoiceBusy(true)
+    setProcessingStage('Transcribing speech (OpenAI primary + Browser fallback)...')
     try {
-      const fd = new FormData()
-      fd.append('file', blob, filename)
-      fd.append('output_language', voiceLanguage)
+      const outcome = await processVoiceWithFallback({
+        audioBlob: blob,
+        filename,
+        voiceLanguage,
+        browserTranscript: cleanBrowserText,
+        uploadStt: async (fileBlob, fname, lang) => {
+          const fd = new FormData()
+          fd.append('file', fileBlob, fname)
+          fd.append('output_language', lang)
+          const res = await api.post('/api/ai/transcribe-voice', fd, { timeout: 18000 })
+          return res.data
+        },
+        parseText: async (textCmd, lang) => {
+          setProcessingStage('Parsing command & checking database...')
+          const res = await api.post(
+            '/api/ai/parse-text',
+            { command: textCmd, output_language: lang, source: 'voice' },
+            { timeout: 15000 },
+          )
+          return res.data
+        },
+      })
 
-      const sttRes = await api.post('/api/ai/transcribe-voice', fd, { timeout: 30000 })
-      const { transcript, stt_latency_ms, needs_llm_extraction, draft: localDraft } = sttRes.data
-
-      setRecognizedText(transcript || '')
-      setSttLatencyMs(stt_latency_ms || null)
-
-      if (!needs_llm_extraction && localDraft) {
-        populateDraft(localDraft, 'voice')
-        setProcessingStage('')
-      } else if (transcript) {
-        setProcessingStage('Extracting customer, type & amount...')
-        const extRes = await api.post(
-          '/api/ai/parse-text',
-          { command: transcript, output_language: voiceLanguage, source: 'voice' },
-          { timeout: 25000 },
-        )
-        const formatted = extRes.data.formatted_transcript || transcript
-        setRecognizedText(formatted)
-        populateDraft(
-          {
-            ...extRes.data,
-            transcript: formatted,
-            output_language: voiceLanguage,
-            latency_ms: stt_latency_ms,
-          },
-          'voice',
-        )
-        setProcessingStage('')
-      } else {
-        setProcessingStage('')
-        setAiError('Speech was unclear or silent. Please try speaking again.')
+      setRecognizedText(outcome.transcript || '')
+      setSttLatencyMs(outcome.sttLatencyMs)
+      if (outcome.fallbackNote) {
+        setSttNotice(outcome.fallbackNote)
       }
+      if (outcome.draft) {
+        populateDraft(outcome.draft, 'voice')
+      }
+      setProcessingStage('')
     } catch (err) {
       setProcessingStage('')
+      if (cleanBrowserText && !recognizedText) {
+        setRecognizedText(cleanBrowserText)
+      }
       setAiError(formatApiError(err))
     } finally {
       inFlightVoiceRef.current = false
-      setAiBusy(false)
+      setVoiceBusy(false)
     }
   }
 
   const reExtractEditedTranscript = async () => {
     const clean = recognizedText.trim()
-    if (!clean || aiBusy) return
+    if (!clean || textBusy) return
     setAiError('')
-    setAiBusy(true)
+    setAiSuccess('')
+    setTextBusy(true)
     setProcessingStage('Processing edited text...')
     try {
       const res = await api.post(
         '/api/ai/parse-text',
         { command: clean, output_language: voiceLanguage, source: 'voice' },
-        { timeout: 25000 },
+        { timeout: 15000 },
       )
       populateDraft(
         { ...res.data, transcript: clean, output_language: voiceLanguage, latency_ms: sttLatencyMs },
@@ -238,23 +285,23 @@ export default function AIHubView({ customers, health, onRefresh }) {
       setAiError(formatApiError(err))
     } finally {
       setProcessingStage('')
-      setAiBusy(false)
+      setTextBusy(false)
     }
   }
 
   const handleParseText = async (e) => {
     e?.preventDefault()
-    if (!command.trim() || aiBusy) return
+    if (!command.trim() || textBusy) return
     setAiError('')
     setAiSuccess('')
-    setAiBusy(true)
+    setTextBusy(true)
     try {
-      const res = await api.post('/api/ai/parse-text', { command })
+      const res = await api.post('/api/ai/parse-text', { command }, { timeout: 15000 })
       populateDraft(res.data, 'text')
     } catch (err) {
       setAiError(formatApiError(err))
     } finally {
-      setAiBusy(false)
+      setTextBusy(false)
     }
   }
 
@@ -277,10 +324,13 @@ export default function AIHubView({ customers, health, onRefresh }) {
   }
 
   const startRecording = async () => {
-    if (recording || aiBusy) return
+    if (recording || voiceBusy) return
     setAiError('')
     setAiSuccess('')
+    setSttNotice('')
     setLiveInterimText('')
+    speechFinalRef.current = ''
+    speechInterimRef.current = ''
     try {
       const stream = await getOrInitMicStream()
       const preferredMime = pickSupportedMime()
@@ -302,14 +352,17 @@ export default function AIHubView({ customers, health, onRefresh }) {
         } catch {
           // Ignore
         }
+        // Brief pause allows browser SpeechRecognition to flush its final segment
+        await new Promise((resolve) => setTimeout(resolve, 250))
         stream.getAudioTracks().forEach((t) => {
           t.enabled = false
         })
         const mimeType = preferredMime || recorder.mimeType || 'audio/webm'
         const ext = mimeType.includes('ogg') ? 'ogg' : mimeType.includes('mp4') ? 'm4a' : 'webm'
         const blob = new Blob(chunksRef.current, { type: mimeType })
+        const capturedSpeech = `${speechFinalRef.current} ${speechInterimRef.current}`.trim()
         setLiveInterimText('')
-        await processVoiceBlob(blob, `voice-entry.${ext}`)
+        await processVoiceBlob(blob, `voice-entry.${ext}`, capturedSpeech)
       }
       mediaRecorderRef.current = recorder
       recorder.start(200)
@@ -326,13 +379,22 @@ export default function AIHubView({ customers, health, onRefresh }) {
           const rec = new SpeechRec()
           rec.continuous = true
           rec.interimResults = true
-          rec.lang = voiceLanguage === 'urdu' ? 'ur-PK' : 'en-PK'
+          rec.lang = getSpeechRecognitionLang(voiceLanguage)
           rec.onresult = (ev) => {
-            let txt = ''
+            let finalPart = ''
+            let interimPart = ''
             for (let i = 0; i < ev.results.length; i++) {
-              txt += ev.results[i][0]?.transcript || ''
+              const piece = ev.results[i][0]?.transcript || ''
+              if (ev.results[i].isFinal) {
+                finalPart += `${piece} `
+              } else {
+                interimPart += `${piece} `
+              }
             }
-            if (txt.trim()) setLiveInterimText(txt.trim())
+            if (finalPart.trim()) speechFinalRef.current = finalPart.trim()
+            speechInterimRef.current = interimPart.trim()
+            const combined = `${speechFinalRef.current} ${speechInterimRef.current}`.trim()
+            if (combined) setLiveInterimText(combined)
           }
           rec.onerror = () => {}
           speechRecRef.current = rec
@@ -373,7 +435,7 @@ export default function AIHubView({ customers, health, onRefresh }) {
     const file = e.target.files?.[0]
     if (!file) return
     setAiError('')
-    setAiBusy(true)
+    setReceiptBusy(true)
     const fd = new FormData()
     fd.append('file', file)
     try {
@@ -382,19 +444,49 @@ export default function AIHubView({ customers, health, onRefresh }) {
     } catch (err) {
       setAiError(formatApiError(err))
     } finally {
-      setAiBusy(false)
+      setReceiptBusy(false)
+    }
+  }
+
+  const confirmAddCustomer = async (e) => {
+    e.preventDefault()
+    if (!addCustomerDraft || savingDraft) return
+    const cleanName = String(addCustomerDraft.full_name || '').trim()
+    const cleanPhone = String(addCustomerDraft.phone_number || '').trim()
+    if (!cleanName || !cleanPhone) {
+      setAiError('Please enter both customer name and mobile number before saving.')
+      return
+    }
+    setAiError('')
+    setSavingDraft(true)
+    try {
+      const res = await api.post('/api/customers', {
+        full_name: cleanName,
+        phone_number: cleanPhone,
+        credit_limit: Number(addCustomerDraft.credit_limit || 20000),
+        whatsapp_consent: Boolean(addCustomerDraft.whatsapp_consent),
+      })
+      setAddCustomerDraft(null)
+      setRecognizedText('')
+      setCommand('')
+      setAiSuccess(`Customer "${res.data.full_name}" added (${res.data.phone_number}).`)
+      await onRefresh()
+    } catch (err) {
+      setAiError(formatApiError(err))
+    } finally {
+      setSavingDraft(false)
     }
   }
 
   const completeNewVoiceCustomer = async (e) => {
     e.preventDefault()
-    if (!pendingVoiceSession?.pending_session_token || aiBusy) return
+    if (!pendingVoiceSession?.pending_session_token || savingDraft) return
     if (!newVoicePhone.trim()) {
       setAiError('Please enter mobile / WhatsApp number.')
       return
     }
     setAiError('')
-    setAiBusy(true)
+    setSavingDraft(true)
     setProcessingStage('Saving new customer & resuming voice transaction...')
     try {
       const res = await api.post(
@@ -414,6 +506,7 @@ export default function AIHubView({ customers, health, onRefresh }) {
         amount: data.amount,
         description: data.description,
         pending_session_token: data.pending_session_token,
+        idempotency_key: `voice-${data.pending_session_token}`,
       })
       setDraftCustomerId(String(data.customer.id))
       setDraftType(data.tx_type || 'credit')
@@ -423,7 +516,7 @@ export default function AIHubView({ customers, health, onRefresh }) {
       setAiError(formatApiError(err))
     } finally {
       setProcessingStage('')
-      setAiBusy(false)
+      setSavingDraft(false)
     }
   }
 
@@ -431,6 +524,7 @@ export default function AIHubView({ customers, health, onRefresh }) {
     const token = pendingVoiceSession?.pending_session_token || draft?.pending_session_token
     setPendingVoiceSession(null)
     setDraft(null)
+    setAddCustomerDraft(null)
     setNewVoicePhone('')
     setRecognizedText('')
     if (token) {
@@ -444,21 +538,24 @@ export default function AIHubView({ customers, health, onRefresh }) {
 
   const confirmAndSaveDraft = async (e) => {
     e.preventDefault()
-    if (!draftCustomerId || !draftAmount) {
-      setAiError('Please select a customer and enter a valid PKR amount before confirming.')
+    if (savingDraft) return
+    const amtNum = Number(draftAmount)
+    if (!draftCustomerId || !Number.isFinite(amtNum) || amtNum <= 0 || !['credit', 'payment'].includes(draftType)) {
+      setAiError('Please validate customer, transaction type (Credit or Payment), and a positive PKR amount before confirming.')
       return
     }
     setAiError('')
-    setAiBusy(true)
+    setSavingDraft(true)
     try {
       const pendingToken = draft?.pending_session_token
       await api.post('/api/transactions', {
         customer_id: Number(draftCustomerId),
         tx_type: draftType,
-        amount: Number(draftAmount),
+        amount: amtNum,
         description: draftDesc || `AI ${draft.source} entry`,
         entry_source: draft.source,
         confirmation_status: 'confirmed',
+        idempotency_key: draft?.idempotency_key || undefined,
         send_whatsapp: sendWhatsapp,
       })
       if (pendingToken) {
@@ -477,7 +574,7 @@ export default function AIHubView({ customers, health, onRefresh }) {
     } catch (err) {
       setAiError(formatApiError(err))
     } finally {
-      setAiBusy(false)
+      setSavingDraft(false)
     }
   }
 
@@ -591,11 +688,11 @@ export default function AIHubView({ customers, health, onRefresh }) {
                 className="saas-input flex-1 rounded-full px-4 py-2.5 text-xs"
               />
               <button
-                disabled={aiBusy}
+                disabled={textBusy}
                 type="submit"
                 className="btn-primary rounded-full px-4 py-2 text-xs"
               >
-                Extract
+                {textBusy ? 'Parsing...' : 'Extract'}
               </button>
             </div>
             <div className="flex flex-wrap gap-1.5 pt-1">
@@ -620,7 +717,7 @@ export default function AIHubView({ customers, health, onRefresh }) {
                   Fast Voice Entry
                 </span>
                 <span className="text-[10px] font-semibold text-[var(--accent-primary)]">
-                  Low-latency STT
+                  OpenAI + Browser STT
                 </span>
               </div>
               <div className="grid grid-cols-3 gap-1 rounded-full bg-[var(--bg-card)] p-1 border border-[var(--border-color)]">
@@ -648,7 +745,7 @@ export default function AIHubView({ customers, health, onRefresh }) {
                 {!recording ? (
                   <button
                     type="button"
-                    disabled={aiBusy}
+                    disabled={voiceBusy}
                     onClick={startRecording}
                     className="btn-primary inline-flex items-center gap-1.5 rounded-full px-3.5 py-2 text-xs disabled:opacity-50"
                   >
@@ -696,6 +793,11 @@ export default function AIHubView({ customers, health, onRefresh }) {
                   <span>{processingStage}</span>
                 </div>
               )}
+              {sttNotice && (
+                <p className="text-[11px] text-[var(--warn-text)] bg-[var(--warn-bg)] border border-[var(--warn-border)] rounded-lg px-2.5 py-1.5">
+                  {sttNotice}
+                </p>
+              )}
             </div>
 
             <div className="saas-panel p-4 space-y-2">
@@ -703,7 +805,8 @@ export default function AIHubView({ customers, health, onRefresh }) {
                 Receipt / Bill Vision
               </span>
               <label className="btn-secondary inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-xs cursor-pointer">
-                <Upload className="w-3.5 h-3.5 text-[var(--accent-primary)]" /> Upload Bill Image
+                <Upload className="w-3.5 h-3.5 text-[var(--accent-primary)]" />{' '}
+                {receiptBusy ? 'Scanning Bill...' : 'Upload Bill Image'}
                 <input type="file" accept="image/*" onChange={handleReceiptUpload} className="hidden" />
               </label>
               <p className="text-[11px] text-[var(--text-secondary)]">
@@ -753,7 +856,7 @@ export default function AIHubView({ customers, health, onRefresh }) {
               <div className="flex justify-end">
                 <button
                   type="button"
-                  disabled={aiBusy}
+                  disabled={textBusy}
                   onClick={reExtractEditedTranscript}
                   className="btn-secondary inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[11px]"
                 >
@@ -828,17 +931,198 @@ export default function AIHubView({ customers, health, onRefresh }) {
                   Cancel
                 </button>
                 <button
-                  disabled={aiBusy}
+                  disabled={savingDraft}
                   type="submit"
                   className="btn-primary px-5 py-2 rounded-full flex items-center gap-1.5"
                 >
                   <CheckCircle2 className="w-4 h-4" />
-                  <span>Save Number &amp; Continue</span>
+                  <span>{savingDraft ? 'Saving...' : 'Save Number & Continue'}</span>
                 </button>
               </div>
             </form>
+          ) : addCustomerDraft ? (
+            <form onSubmit={confirmAddCustomer} className="animate-card-enter space-y-3 text-xs">
+              <div className="saas-panel p-3">
+                <p className="font-bold text-[var(--text-main)]">Confirm New Customer Details</p>
+                {addCustomerDraft.existing_match && (
+                  <p className="text-[11px] text-[var(--warn-text)] mt-1">
+                    Note: Existing customer &ldquo;{addCustomerDraft.existing_match.full_name}&rdquo; found with similar name. Ensure phone number is unique.
+                  </p>
+                )}
+              </div>
+              <div>
+                <label className="block text-[var(--text-main)] font-semibold mb-1">Full Name *</label>
+                <input
+                  required
+                  value={addCustomerDraft.full_name}
+                  onChange={(e) => setAddCustomerDraft((p) => ({ ...p, full_name: e.target.value }))}
+                  className="saas-input w-full rounded-xl px-3 py-2"
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[var(--text-main)] font-semibold mb-1">Mobile Number *</label>
+                  <input
+                    required
+                    value={addCustomerDraft.phone_number}
+                    onChange={(e) => setAddCustomerDraft((p) => ({ ...p, phone_number: e.target.value }))}
+                    placeholder="03001234567"
+                    className="saas-input w-full rounded-xl px-3 py-2"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[var(--text-main)] font-semibold mb-1">Credit Limit (PKR)</label>
+                  <input
+                    type="number"
+                    min="500"
+                    value={addCustomerDraft.credit_limit}
+                    onChange={(e) => setAddCustomerDraft((p) => ({ ...p, credit_limit: e.target.value }))}
+                    className="saas-input w-full rounded-xl px-3 py-2"
+                  />
+                </div>
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setAddCustomerDraft(null)}
+                  className="btn-secondary px-4 py-2 rounded-full"
+                >
+                  Cancel
+                </button>
+                <button
+                  disabled={savingDraft}
+                  type="submit"
+                  className="btn-primary px-5 py-2 rounded-full flex items-center gap-1.5"
+                >
+                  <CheckCircle2 className="w-4 h-4" />
+                  <span>{savingDraft ? 'Saving...' : 'Create Customer'}</span>
+                </button>
+              </div>
+            </form>
+          ) : actionResult ? (
+            <div className="animate-card-enter space-y-3 text-xs">
+              {actionResult.intent === 'outstanding_summary' && (
+                <div className="space-y-2.5">
+                  <div className="saas-panel p-3 flex items-center justify-between">
+                    <span className="font-bold text-[var(--text-main)]">
+                      Outstanding Customers ({actionResult.action_data?.count ?? 0})
+                    </span>
+                    <span className="font-extrabold text-sm" style={{ color: 'var(--credit-text)' }}>
+                      {formatPKR(actionResult.action_data?.total_outstanding ?? 0)}
+                    </span>
+                  </div>
+                  <div className="max-h-64 overflow-y-auto space-y-1.5">
+                    {(actionResult.action_data?.customers || []).map((c) => (
+                      <div key={c.id} className="flex items-center justify-between rounded-xl border border-[var(--border-color)] px-3 py-2">
+                        <div>
+                          <span className="font-bold text-[var(--text-main)] block">{c.full_name}</span>
+                          <span className="text-[11px] text-[var(--text-secondary)]">{c.phone_number}</span>
+                        </div>
+                        <span className="font-bold" style={{ color: 'var(--credit-text)' }}>
+                          {formatPKR(c.current_balance)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {actionResult.intent === 'search_customer' && (
+                <div className="space-y-2 max-h-72 overflow-y-auto">
+                  {(actionResult.action_data?.customers || []).length === 0 ? (
+                    <p className="text-[var(--text-secondary)]">No matching customers found.</p>
+                  ) : (
+                    actionResult.action_data.customers.map((c) => (
+                      <div key={c.id} className="flex items-center justify-between rounded-xl border border-[var(--border-color)] px-3 py-2">
+                        <div>
+                          <span className="font-bold text-[var(--text-main)] block">{c.full_name}</span>
+                          <span className="text-[11px] text-[var(--text-secondary)]">{c.phone_number} · Limit {formatPKR(c.credit_limit)}</span>
+                        </div>
+                        <span className="font-bold text-[var(--text-main)]">{formatPKR(c.current_balance)}</span>
+                      </div>
+                    ))
+                  )}
+                </div>
+              )}
+
+              {actionResult.intent === 'search_transactions' && (
+                <div className="space-y-2 max-h-72 overflow-y-auto">
+                  {(actionResult.action_data?.transactions || []).length === 0 ? (
+                    <p className="text-[var(--text-secondary)]">No matching transactions found.</p>
+                  ) : (
+                    actionResult.action_data.transactions.map((t) => (
+                      <div key={t.id} className="flex items-center justify-between rounded-xl border border-[var(--border-color)] px-3 py-2">
+                        <div>
+                          <span className="font-bold text-[var(--text-main)] block">
+                            {t.customer_name} · <span className="uppercase">{t.tx_type}</span>
+                          </span>
+                          <span className="text-[11px] text-[var(--text-secondary)]">
+                            {t.tx_date} · {t.description}
+                          </span>
+                        </div>
+                        <span
+                          className="font-bold"
+                          style={{ color: t.tx_type === 'payment' ? 'var(--payment-text)' : 'var(--credit-text)' }}
+                        >
+                          {t.tx_type === 'payment' ? '-' : '+'} {formatPKR(t.amount)}
+                        </span>
+                      </div>
+                    ))
+                  )}
+                </div>
+              )}
+
+              {actionResult.intent === 'ledger_report' && (
+                <div className="space-y-2.5">
+                  {actionResult.action_data?.scope === 'customer' && actionResult.action_data.customer && (
+                    <div className="saas-panel p-3 space-y-1">
+                      <div className="flex justify-between font-bold text-[var(--text-main)]">
+                        <span>{actionResult.action_data.customer.full_name} Ledger</span>
+                        <span>Balance: {formatPKR(actionResult.action_data.customer.current_balance)}</span>
+                      </div>
+                      <div className="flex justify-between text-[11px] text-[var(--text-secondary)]">
+                        <span>Total Credit: {formatPKR(actionResult.action_data.customer.total_credit)}</span>
+                        <span>Total Paid: {formatPKR(actionResult.action_data.customer.total_payments)}</span>
+                      </div>
+                    </div>
+                  )}
+                  {actionResult.action_data?.scope === 'store' && actionResult.action_data.summary && (
+                    <div className="saas-panel p-3 flex justify-between font-bold text-[var(--text-main)]">
+                      <span>Store Ledger ({actionResult.action_data.summary.total_customers} customers)</span>
+                      <span>Outstanding: {formatPKR(actionResult.action_data.summary.total_outstanding_credit)}</span>
+                    </div>
+                  )}
+                  <div className="max-h-56 overflow-y-auto space-y-1.5">
+                    {(actionResult.action_data?.transactions || []).map((t) => (
+                      <div key={t.id} className="flex items-center justify-between rounded-xl border border-[var(--border-color)] px-3 py-1.5">
+                        <div>
+                          <span className="font-semibold text-[var(--text-main)] block">
+                            {t.customer_name} ({t.tx_type})
+                          </span>
+                          <span className="text-[11px] text-[var(--text-secondary)]">{t.tx_date} · {t.description}</span>
+                        </div>
+                        <span className="font-bold">{formatPKR(t.amount)}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
           ) : draft ? (
             <form onSubmit={confirmAndSaveDraft} className="animate-card-enter space-y-3 text-xs">
+              {draft.ambiguous && (
+                <div
+                  role="alert"
+                  className="rounded-xl border p-3 text-[11px] font-semibold"
+                  style={{
+                    backgroundColor: 'var(--warn-bg)',
+                    borderColor: 'var(--warn-border)',
+                    color: 'var(--warn-text)',
+                  }}
+                >
+                  {draft.ambiguity_reason || 'Please choose Credit or Payment before saving.'}
+                </div>
+              )}
               {draft.customer_phone_display && (
                 <div
                   className="rounded-xl border p-3 space-y-1"
@@ -887,12 +1171,14 @@ export default function AIHubView({ customers, health, onRefresh }) {
               </div>
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-[var(--text-main)] font-semibold mb-1">Type</label>
+                  <label className="block text-[var(--text-main)] font-semibold mb-1">Type *</label>
                   <select
+                    required
                     value={draftType}
                     onChange={(e) => setDraftType(e.target.value)}
                     className="saas-input w-full rounded-xl px-3 py-2"
                   >
+                    <option value="">Select Type...</option>
                     <option value="credit">Credit (Udhaar)</option>
                     <option value="payment">Payment Received</option>
                   </select>
@@ -939,12 +1225,12 @@ export default function AIHubView({ customers, health, onRefresh }) {
                   Discard
                 </button>
                 <button
-                  disabled={aiBusy}
+                  disabled={savingDraft}
                   type="submit"
                   className="btn-primary px-5 py-2 rounded-full flex items-center gap-1.5"
                 >
                   <CheckCircle2 className="w-4 h-4" />
-                  <span>Approve &amp; Save</span>
+                  <span>{savingDraft ? 'Saving...' : 'Approve & Save'}</span>
                 </button>
               </div>
             </form>

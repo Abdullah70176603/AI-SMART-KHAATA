@@ -8,6 +8,7 @@ import {
   logAudit,
   normalizePakistaniPhone,
   serializeCustomer,
+  serializeTransaction,
 } from './ledgerService.js'
 
 let _cachedClient = null
@@ -99,10 +100,33 @@ export async function matchCustomer(db, nameHint, preloadedCustomers = null) {
   return null
 }
 
+function extractPhoneHint(text) {
+  const m = String(text || '').match(/(?:\+?92|0)[\s-]*3\d{2}[\s-]*\d{7}/)
+  if (!m) return null
+  return m[0].replace(/[\s-]+/g, '')
+}
+
+function cleanCommandNamePhrase(text) {
+  return String(text || '')
+    .replace(/(?:\+?92|0)[\s-]*3\d{2}[\s-]*\d{7}/g, ' ')
+    .replace(
+      /\b(add|new|create|search|find|lookup|show|list|generate|get|check|customer|customers|ledger|khata|khaata|statement|transactions?|payments?|credits?|udhaar|udhar|naya|nayi|shamil|karo|kar|do|dein|dikhao|batao|dhoondo|banao|phone|number|mobile|with|named|name|ka|ke|ki|ko|for|to|of)\b/gi,
+      ' ',
+    )
+    .replace(/[:,'".-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
 export async function ruleParseCommand(db, text, preloadedCustomers = null) {
   const raw = String(text || '').trim()
   const normText = normalizeDigits(raw)
-  let lower = normText.toLowerCase()
+  const phoneDetected = extractPhoneHint(normText)
+  // Strip phone number before matching PKR currency amounts
+  const textWithoutPhone = phoneDetected
+    ? normText.replace(/(?:\+?92|0)[\s-]*3\d{2}[\s-]*\d{7}/g, ' ')
+    : normText
+  let lower = textWithoutPhone.toLowerCase()
   for (const [urduName, romanName] of Object.entries(URDU_NAME_ALIASES)) {
     if (normText.includes(urduName)) {
       lower = `${lower} ${romanName}`
@@ -150,12 +174,112 @@ export async function ruleParseCommand(db, text, preloadedCustomers = null) {
   }
 
   const hasCreditWord =
-    /\b(udhaar|udhar|credit|add|borrow|khata)\b/i.test(lower) ||
+    /\b(udhaar|udhar|credit|add|borrow|khata|khate)\b/i.test(lower) ||
     ['ادھار', 'شامل'].some((w) => lower.includes(w))
   const hasPaymentWord =
     /\b(payment|pay|paid|diye|diya|wapas|jama|receive|received|clear|di hain|kar di)\b/i.test(lower) ||
     ['پیمنٹ', 'دیے', 'دیا', 'جمع', 'واپس'].some((w) => lower.includes(w))
 
+  // 1. Add Customer command (when no transaction amount is spoken)
+  const isAddCustomer =
+    (/\b(add|new|create|naya|nayi|shamil)\s+(?:a\s+)?customer\b/i.test(lower) ||
+      /\bcustomer\s+(?:add|create|shamil)\b/i.test(lower) ||
+      (/(?:کسٹمر)/.test(raw) && /(?:شامل|ایڈ|نیا)/.test(raw))) &&
+    amount === null
+  if (isAddCustomer) {
+    const cleanedName = detectedName || cleanCommandNamePhrase(textWithoutPhone)
+    return {
+      intent: 'add_customer',
+      tx_type: null,
+      amount: null,
+      customer_name_detected: cleanedName || null,
+      phone_number_detected: phoneDetected,
+      matched_customer: matched,
+      description: raw,
+      requires_confirmation: true,
+      mode: 'fast_local_rule',
+    }
+  }
+
+  // 2. Show Outstanding Balances summary
+  const isOutstandingQuery =
+    (/\b(outstanding|baqi|baki|unpaid|sab ka udhaar|kis kis ka)\b/i.test(lower) ||
+      /(?:بقایا|ادھار کی لسٹ)/.test(raw)) &&
+    amount === null &&
+    !matched
+  if (isOutstandingQuery) {
+    return {
+      intent: 'outstanding_summary',
+      tx_type: null,
+      amount: null,
+      customer_name_detected: null,
+      matched_customer: null,
+      description: raw,
+      requires_confirmation: false,
+      mode: 'fast_local_rule',
+    }
+  }
+
+  // 3. Ledger / Statement report command (without explicit credit/payment amount)
+  const isLedgerQuery =
+    (/\b(ledger|statement|hisab kitab|history|khata|khaata)\b/i.test(lower) ||
+      /(?:کھاتہ|لیجر|اسٹیٹمنٹ)/.test(raw)) &&
+    amount === null &&
+    !/\b(add|udhaar|udhar|credit|payment|pay|paid|diye|jama)\b/i.test(lower)
+  if (isLedgerQuery) {
+    return {
+      intent: 'ledger_report',
+      tx_type: null,
+      amount: null,
+      customer_name_detected: detectedName || cleanCommandNamePhrase(textWithoutPhone) || null,
+      matched_customer: matched,
+      description: raw,
+      requires_confirmation: false,
+      mode: 'fast_local_rule',
+    }
+  }
+
+  // 4. Search Transactions command
+  const isSearchTx =
+    /\b(search|find|show|list|dikhao|dhoondo|check|recent)\b/i.test(lower) &&
+    /\b(transactions?|entries|payments?|credits?|history)\b/i.test(lower) &&
+    amount === null
+  if (isSearchTx) {
+    const filterType = hasPaymentWord && !hasCreditWord ? 'payment' : hasCreditWord && !hasPaymentWord ? 'credit' : null
+    return {
+      intent: 'search_transactions',
+      tx_type: filterType,
+      amount: null,
+      today_only: /\b(aaj|today)\b/i.test(lower),
+      customer_name_detected: detectedName,
+      matched_customer: matched,
+      description: raw,
+      requires_confirmation: false,
+      mode: 'fast_local_rule',
+    }
+  }
+
+  // 5. Search Customer command
+  const isSearchCustomer =
+    (/\b(search|find|lookup|dhoondo|dikhao|list|show)\b/i.test(lower) &&
+      /\b(customers?|grahak)\b/i.test(lower)) ||
+    /\bcustomer\s+(?:search|dhoondo)\b/i.test(lower)
+  if (isSearchCustomer && amount === null) {
+    const searchQuery = cleanCommandNamePhrase(textWithoutPhone)
+    return {
+      intent: 'search_customer',
+      tx_type: null,
+      amount: null,
+      search_query: searchQuery || detectedName || '',
+      customer_name_detected: detectedName || searchQuery || null,
+      matched_customer: matched,
+      description: raw,
+      requires_confirmation: false,
+      mode: 'fast_local_rule',
+    }
+  }
+
+  // 6. Single-customer Balance Query
   let isBalanceQuery =
     (/\b(balance|batao|kitna|hisaab|total)\b/i.test(lower) ||
       ['بیلنس', 'حساب', 'کتنا', 'بتاؤ'].some((w) => lower.includes(w))) &&
@@ -182,8 +306,25 @@ export async function ruleParseCommand(db, text, preloadedCustomers = null) {
     }
   }
 
-  const explicitCredit = /\b(udhaar|udhar|credit)\b/i.test(lower) || lower.includes('ادھار')
-  const txType = hasPaymentWord && !explicitCredit ? 'payment' : 'credit'
+  // 7. Transaction Draft (Credit / Payment) — flag ambiguity if type is unclear
+  const explicitCredit =
+    /\b(udhaar|udhar|credit|borrow|add)\b/i.test(lower) || lower.includes('ادھار')
+  let txType = null
+  let ambiguous = false
+  let ambiguityReason = ''
+  if (hasPaymentWord && !explicitCredit) {
+    txType = 'payment'
+  } else if (explicitCredit && !hasPaymentWord) {
+    txType = 'credit'
+  } else if (hasCreditWord && !hasPaymentWord) {
+    txType = 'credit'
+  } else {
+    ambiguous = true
+    ambiguityReason =
+      hasPaymentWord && explicitCredit
+        ? 'Command mentions both credit and payment — please select Transaction Type before saving.'
+        : 'Transaction type is unclear (Credit vs Payment). Please select type before saving.'
+  }
 
   return {
     intent: 'transaction_draft',
@@ -193,8 +334,165 @@ export async function ruleParseCommand(db, text, preloadedCustomers = null) {
     matched_customer: matched,
     description: raw,
     requires_confirmation: true,
+    ambiguous,
+    ambiguity_reason: ambiguityReason || undefined,
+    idempotency_key: crypto.randomUUID(),
     mode: 'fast_local_rule',
   }
+}
+
+async function hydrateIntentActionData(db, result, customers) {
+  if (!result || !['outstanding_summary', 'search_customer', 'search_transactions', 'ledger_report'].includes(result.intent)) {
+    return result
+  }
+
+  if (result.intent === 'outstanding_summary') {
+    const outList = []
+    let totalOutstanding = 0
+    for (const c of customers) {
+      const totals = await computeCustomerTotals(db, c.id)
+      if (totals.current_balance > 0) {
+        totalOutstanding = Number((totalOutstanding + totals.current_balance).toFixed(2))
+        outList.push({
+          id: Number(c.id),
+          full_name: c.full_name,
+          phone_number: c.phone_number,
+          current_balance: totals.current_balance,
+          credit_limit: Number(c.credit_limit),
+        })
+      }
+    }
+    outList.sort((a, b) => b.current_balance - a.current_balance)
+    result.action_data = {
+      total_outstanding: totalOutstanding,
+      count: outList.length,
+      customers: outList,
+    }
+    return result
+  }
+
+  if (result.intent === 'search_customer') {
+    const needle = String(result.search_query || result.customer_name_detected || '').trim().toLowerCase()
+    const filtered = needle
+      ? customers.filter(
+          (c) =>
+            c.full_name.toLowerCase().includes(needle) ||
+            String(c.phone_number || '').toLowerCase().includes(needle),
+        )
+      : customers
+    const out = []
+    for (const c of filtered.slice(0, 20)) {
+      const totals = await computeCustomerTotals(db, c.id)
+      out.push({
+        id: Number(c.id),
+        full_name: c.full_name,
+        phone_number: c.phone_number,
+        current_balance: totals.current_balance,
+        credit_limit: Number(c.credit_limit),
+      })
+    }
+    result.action_data = {
+      query: needle,
+      count: out.length,
+      customers: out,
+    }
+    return result
+  }
+
+  if (result.intent === 'search_transactions') {
+    const where = [`t.confirmation_status = 'confirmed'`]
+    const params = []
+    let idx = 1
+    if (result.matched_customer?.id) {
+      where.push(`t.customer_id = $${idx++}`)
+      params.push(Number(result.matched_customer.id))
+    }
+    if (result.tx_type && ['credit', 'payment'].includes(result.tx_type)) {
+      where.push(`t.tx_type = $${idx++}`)
+      params.push(result.tx_type)
+    }
+    params.push(50)
+    const { rows } = await db.query(
+      `SELECT t.*, c.full_name AS customer_name
+       FROM transactions t
+       LEFT JOIN customers c ON c.id = t.customer_id
+       WHERE ${where.join(' AND ')}
+       ORDER BY t.tx_date DESC, t.id DESC
+       LIMIT $${idx}`,
+      params,
+    )
+    const todayStr = nowKarachiParts().dateStr
+    const filteredRows = result.today_only
+      ? rows.filter((r) => toDateString(r.tx_date) === todayStr)
+      : rows
+    const serialized = []
+    for (const t of filteredRows.slice(0, 20)) {
+      serialized.push(await serializeTransaction(db, t))
+    }
+    result.action_data = {
+      count: serialized.length,
+      today_only: Boolean(result.today_only),
+      tx_type: result.tx_type || null,
+      customer_name: result.matched_customer?.full_name || null,
+      transactions: serialized,
+    }
+    return result
+  }
+
+  if (result.intent === 'ledger_report') {
+    if (result.matched_customer?.id) {
+      const custId = Number(result.matched_customer.id)
+      const [totals, txRes] = await Promise.all([
+        computeCustomerTotals(db, custId),
+        db.query(
+          `SELECT t.*, c.full_name AS customer_name
+           FROM transactions t
+           LEFT JOIN customers c ON c.id = t.customer_id
+           WHERE t.customer_id = $1 AND t.confirmation_status = 'confirmed'
+           ORDER BY t.tx_date DESC, t.id DESC
+           LIMIT 20`,
+          [custId],
+        ),
+      ])
+      const txs = []
+      for (const r of txRes.rows) txs.push(await serializeTransaction(db, r))
+      result.action_data = {
+        scope: 'customer',
+        customer: {
+          ...result.matched_customer,
+          total_credit: totals.total_credit,
+          total_payments: totals.total_payments,
+          current_balance: totals.current_balance,
+        },
+        transactions: txs,
+      }
+    } else {
+      const [metrics, txRes] = await Promise.all([
+        getDashboardMetrics(db),
+        db.query(
+          `SELECT t.*, c.full_name AS customer_name
+           FROM transactions t
+           LEFT JOIN customers c ON c.id = t.customer_id
+           WHERE t.confirmation_status = 'confirmed'
+           ORDER BY t.tx_date DESC, t.id DESC
+           LIMIT 20`,
+        ),
+      ])
+      const txs = []
+      for (const r of txRes.rows) txs.push(await serializeTransaction(db, r))
+      result.action_data = {
+        scope: 'store',
+        summary: {
+          total_customers: metrics.total_customers,
+          total_outstanding_credit: metrics.total_outstanding_credit,
+          today_credit: metrics.today_credit,
+          today_payments: metrics.today_payments,
+        },
+        transactions: txs,
+      }
+    }
+  }
+  return result
 }
 
 async function attachPendingCustomerSession(db, result, transcript, langMode = 'roman_urdu') {
@@ -365,11 +663,16 @@ export async function extractTransactionFromText(
 
   const clearlyResolvedLocally =
     !needsScriptTranslation &&
-    localParsed.customer_name_detected !== null &&
-    (localParsed.matched_customer !== null || localParsed.intent === 'transaction_draft') &&
-    (localParsed.amount !== null || localParsed.intent === 'balance_query')
+    (['outstanding_summary', 'search_customer', 'search_transactions', 'ledger_report'].includes(
+      localParsed.intent,
+    ) ||
+      (localParsed.intent === 'add_customer' && localParsed.customer_name_detected !== null) ||
+      (localParsed.customer_name_detected !== null &&
+        (localParsed.matched_customer !== null || localParsed.intent === 'transaction_draft') &&
+        (localParsed.amount !== null || localParsed.intent === 'balance_query')))
 
   if (!settings.openai_configured || clearlyResolvedLocally) {
+    await hydrateIntentActionData(db, localParsed, customers)
     if (source === 'voice') {
       await Promise.all([
         attachPendingCustomerSession(db, localParsed, text, outputLanguage || 'roman_urdu'),
@@ -398,16 +701,18 @@ export async function extractTransactionFromText(
     `Known customers: ${customerNames.join(', ') || 'None'}. ` +
     langInstruction +
     'Return strict JSON with keys: ' +
-    '{"intent": "transaction_draft" | "balance_query", ' +
+    '{"intent": "transaction_draft" | "balance_query" | "add_customer" | "search_customer" | "outstanding_summary" | "search_transactions" | "ledger_report", ' +
     '"tx_type": "credit" | "payment" | null, ' +
     '"customer_name": string | null, ' +
+    '"phone_number": string | null, ' +
+    '"search_query": string | null, ' +
     '"amount": number | null, ' +
     '"description": string, ' +
     '"formatted_transcript": string}. ' +
     'Always extract the customer_name spoken/written in the command even if they are a brand-new customer not in Known customers yet. ' +
     "Words like udhaar/udhar/credit/add mean tx_type='credit'. " +
     "Words like payment/diye/jama/paid/receive mean tx_type='payment'. " +
-    "Questions asking balance/kitna udhaar mean intent='balance_query'."
+    "Leave tx_type=null if unclear. Questions asking balance/kitna udhaar mean intent='balance_query'."
 
   try {
     const resp = await client.chat.completions.create({
@@ -429,17 +734,28 @@ export async function extractTransactionFromText(
       localParsed.matched_customer.full_name.toLowerCase() === String(detectedName).trim().toLowerCase()
         ? localParsed.matched_customer
         : await matchCustomer(db, detectedName, customers)
+    const resolvedIntent = data.intent || 'transaction_draft'
+    const resolvedTxType = data.tx_type ?? null
     const result = {
-      intent: data.intent || 'transaction_draft',
-      tx_type: data.tx_type ?? null,
+      intent: resolvedIntent,
+      tx_type: resolvedTxType,
       amount: data.amount !== null && data.amount !== undefined ? Number(data.amount) : null,
       customer_name_detected: detectedName,
+      phone_number_detected: data.phone_number || localParsed.phone_number_detected || null,
+      search_query: data.search_query || localParsed.search_query || null,
       matched_customer: matched,
       description: data.description || text,
       formatted_transcript: data.formatted_transcript || text,
-      requires_confirmation: data.intent !== 'balance_query',
+      requires_confirmation: !['balance_query', 'outstanding_summary', 'search_customer', 'search_transactions', 'ledger_report'].includes(resolvedIntent),
+      ambiguous: resolvedIntent === 'transaction_draft' && !['credit', 'payment'].includes(resolvedTxType),
+      ambiguity_reason:
+        resolvedIntent === 'transaction_draft' && !['credit', 'payment'].includes(resolvedTxType)
+          ? 'Transaction type is unclear (Credit vs Payment). Please select type before saving.'
+          : undefined,
+      idempotency_key: resolvedIntent === 'transaction_draft' ? crypto.randomUUID() : undefined,
       mode: 'openai',
     }
+    await hydrateIntentActionData(db, result, customers)
     if (source === 'voice') {
       await Promise.all([
         attachPendingCustomerSession(
@@ -456,6 +772,7 @@ export async function extractTransactionFromText(
     return result
   } catch (err) {
     localParsed.openai_fallback_reason = String(err?.message || err).slice(0, 200)
+    await hydrateIntentActionData(db, localParsed, customers)
     if (source === 'voice') {
       await Promise.all([
         attachPendingCustomerSession(db, localParsed, text, outputLanguage || 'roman_urdu'),
@@ -626,14 +943,19 @@ export async function transcribeVoiceOnly(
   const resolvedLocally =
     Boolean(transcript) &&
     scriptMatches &&
-    (fast.matched_customer !== null || fast.customer_name_detected !== null) &&
-    (fast.amount !== null || fast.intent === 'balance_query')
+    (['outstanding_summary', 'search_customer', 'search_transactions', 'ledger_report'].includes(
+      fast.intent,
+    ) ||
+      (fast.intent === 'add_customer' && fast.customer_name_detected !== null) ||
+      ((fast.matched_customer !== null || fast.customer_name_detected !== null) &&
+        (fast.amount !== null || fast.intent === 'balance_query')))
 
   if (resolvedLocally) {
     fast.transcript = transcript
     fast.output_language = langMode
     fast.latency_ms = sttMs
     fast.mode = 'stt_fast_local_extract'
+    await hydrateIntentActionData(db, fast, customers)
     await Promise.all([
       attachPendingCustomerSession(db, fast, transcript, langMode),
       logAi(db, 'voice', transcript, JSON.stringify(fast), getSettings().OPENAI_STT_MODEL, 'success'),
