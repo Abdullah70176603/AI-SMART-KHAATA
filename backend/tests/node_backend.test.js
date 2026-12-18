@@ -1,0 +1,1209 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { createAppServer } from '../src/app.js'
+import { normalizePgConnectionString } from '../src/db.js'
+import { seedInitialData } from '../src/services/ledgerService.js'
+import { setOpenAIClientFactory } from '../src/services/aiService.js'
+import {
+  buildMessageText,
+  getUltramsgInstanceBaseUrl,
+} from '../src/services/ultramsgService.js'
+
+/**
+ * Lightweight in-memory SQL store implementing the exact queries used by the Node.js services,
+ * keeping all tests isolated so live PostgreSQL records are never mutated during unit/API tests.
+ */
+function createInMemoryDb() {
+  const tables = {
+    customers: [],
+    transactions: [],
+    payments: [],
+    message_logs: [],
+    notification_settings: [],
+    ai_activity_logs: [],
+    audit_logs: [],
+    pending_voice_sessions: [],
+  }
+  const seq = {
+    customers: 1,
+    transactions: 1,
+    payments: 1,
+    message_logs: 1,
+    ai_activity_logs: 1,
+    audit_logs: 1,
+    pending_voice_sessions: 1,
+  }
+
+  function cloneRow(r) {
+    return r ? { ...r } : r
+  }
+
+  async function query(sql, params = []) {
+    const q = sql.replace(/\s+/g, ' ').trim()
+
+    // notification_settings
+    if (q.startsWith('INSERT INTO notification_settings')) {
+      if (!tables.notification_settings.find((r) => r.id === 1)) {
+        const row = {
+          id: 1,
+          pause_all_automated: false,
+          monthly_reminder_enabled: true,
+          monthly_reminder_day: 1,
+          daily_reminder_enabled: false,
+          rate_limit_seconds: 1.5,
+          updated_at: new Date(),
+        }
+        tables.notification_settings.push(row)
+        return { rows: [cloneRow(row)] }
+      }
+      return { rows: [] }
+    }
+    if (q === 'SELECT * FROM notification_settings WHERE id = 1') {
+      return { rows: tables.notification_settings.filter((r) => r.id === 1).map(cloneRow) }
+    }
+    if (q === 'SELECT pause_all_automated FROM notification_settings WHERE id = 1') {
+      return { rows: tables.notification_settings.filter((r) => r.id === 1).map(cloneRow) }
+    }
+    if (q.startsWith('UPDATE notification_settings SET pause_all_automated = TRUE')) {
+      tables.notification_settings[0].pause_all_automated = true
+      tables.notification_settings[0].updated_at = params[0]
+      return { rows: [cloneRow(tables.notification_settings[0])] }
+    }
+    if (q.startsWith('UPDATE notification_settings SET pause_all_automated = FALSE')) {
+      tables.notification_settings[0].pause_all_automated = false
+      tables.notification_settings[0].updated_at = params[0]
+      return { rows: [cloneRow(tables.notification_settings[0])] }
+    }
+    if (q.startsWith('UPDATE notification_settings SET pause_all_automated = $1')) {
+      const s = tables.notification_settings[0]
+      s.pause_all_automated = params[0]
+      s.monthly_reminder_enabled = params[1]
+      s.daily_reminder_enabled = params[2]
+      s.rate_limit_seconds = params[3]
+      s.updated_at = params[4]
+      return { rows: [cloneRow(s)] }
+    }
+
+    // customers
+    if (q === 'SELECT COUNT(*) AS cnt FROM customers') {
+      return { rows: [{ cnt: tables.customers.length }] }
+    }
+    if (q === 'SELECT * FROM customers ORDER BY id ASC') {
+      return { rows: [...tables.customers].sort((a, b) => a.id - b.id).map(cloneRow) }
+    }
+    if (q === 'SELECT full_name FROM customers ORDER BY id ASC') {
+      return {
+        rows: [...tables.customers]
+          .sort((a, b) => a.id - b.id)
+          .map((c) => ({ full_name: c.full_name })),
+      }
+    }
+    if (q.startsWith('SELECT * FROM customers WHERE full_name ILIKE $1')) {
+      const needle = params[0].replace(/%/g, '').toLowerCase()
+      return {
+        rows: tables.customers
+          .filter(
+            (c) =>
+              c.full_name.toLowerCase().includes(needle) ||
+              c.phone_number.toLowerCase().includes(needle) ||
+              c.whatsapp_number.toLowerCase().includes(needle),
+          )
+          .map(cloneRow),
+      }
+    }
+    if (q === 'SELECT * FROM customers WHERE whatsapp_consent = TRUE AND reminder_enabled = TRUE ORDER BY id ASC') {
+      return {
+        rows: tables.customers.filter((c) => c.whatsapp_consent && c.reminder_enabled).map(cloneRow),
+      }
+    }
+    if (q === 'SELECT * FROM customers WHERE id = $1' || q === 'SELECT id, full_name FROM customers WHERE id = $1') {
+      return { rows: tables.customers.filter((c) => c.id === Number(params[0])).map(cloneRow) }
+    }
+    if (q === 'SELECT full_name FROM customers WHERE id = $1') {
+      return { rows: tables.customers.filter((c) => c.id === Number(params[0])).map(cloneRow) }
+    }
+    if (q === 'SELECT id, full_name FROM customers WHERE phone_number = $1 LIMIT 1') {
+      return { rows: tables.customers.filter((c) => c.phone_number === params[0]).slice(0, 1).map(cloneRow) }
+    }
+    if (q === 'SELECT id FROM customers WHERE phone_number = $1 AND id <> $2 LIMIT 1') {
+      return {
+        rows: tables.customers
+          .filter((c) => c.phone_number === params[0] && c.id !== Number(params[1]))
+          .slice(0, 1)
+          .map(cloneRow),
+      }
+    }
+    if (q.startsWith('INSERT INTO customers')) {
+      let row
+      if (q.includes('VALUES ($1, $2, $2, $3, $4, $5, TRUE, TRUE, $6, $6)')) {
+        row = {
+          id: seq.customers++,
+          full_name: params[0],
+          phone_number: params[1],
+          whatsapp_number: params[1],
+          address: params[2],
+          credit_limit: params[3],
+          whatsapp_consent: params[4],
+          reminder_enabled: true,
+          is_demo: true,
+          created_at: params[5],
+          updated_at: params[5],
+        }
+      } else if (q.includes('VALUES ($1, $2, $2, 20000.00, TRUE, TRUE, FALSE, $3, $3)')) {
+        row = {
+          id: seq.customers++,
+          full_name: params[0],
+          phone_number: params[1],
+          whatsapp_number: params[1],
+          address: null,
+          credit_limit: 20000,
+          whatsapp_consent: true,
+          reminder_enabled: true,
+          is_demo: false,
+          created_at: params[2],
+          updated_at: params[2],
+        }
+      } else {
+        row = {
+          id: seq.customers++,
+          full_name: params[0],
+          phone_number: params[1],
+          whatsapp_number: params[2],
+          address: params[3],
+          credit_limit: params[4],
+          whatsapp_consent: params[5],
+          reminder_enabled: params[6],
+          is_demo: params[7],
+          created_at: params[8],
+          updated_at: params[8],
+        }
+      }
+      tables.customers.push(row)
+      return { rows: [cloneRow(row)] }
+    }
+    if (q.startsWith('UPDATE customers SET ')) {
+      const custId = Number(params[params.length - 1])
+      const cust = tables.customers.find((c) => c.id === custId)
+      const setPart = q.slice('UPDATE customers SET '.length, q.indexOf(' WHERE '))
+      const assignments = setPart.split(',').map((s) => s.trim())
+      for (const a of assignments) {
+        const [col, pRef] = a.split('=').map((x) => x.trim())
+        const pIdx = Number(pRef.slice(1)) - 1
+        cust[col] = params[pIdx]
+      }
+      return { rows: [cloneRow(cust)] }
+    }
+
+    // transactions
+    if (q.startsWith('SELECT id, tx_type, amount, reference_tx_id FROM transactions WHERE customer_id = $1')) {
+      return {
+        rows: tables.transactions
+          .filter((t) => t.customer_id === Number(params[0]) && t.confirmation_status === 'confirmed')
+          .map(cloneRow),
+      }
+    }
+    if (q.startsWith('SELECT tx_type, tx_date FROM transactions WHERE customer_id = $1')) {
+      return {
+        rows: tables.transactions
+          .filter((t) => t.customer_id === Number(params[0]) && t.confirmation_status === 'confirmed')
+          .map(cloneRow),
+      }
+    }
+    if (q.startsWith('SELECT id FROM transactions WHERE reference_tx_id = $1 AND tx_type = \'reversal\'')) {
+      return {
+        rows: tables.transactions
+          .filter(
+            (t) =>
+              t.reference_tx_id === Number(params[0]) &&
+              t.tx_type === 'reversal' &&
+              t.confirmation_status === 'confirmed',
+          )
+          .slice(0, 1)
+          .map(cloneRow),
+      }
+    }
+    if (q === 'SELECT * FROM transactions WHERE id = $1' || q === 'SELECT id, tx_type, amount FROM transactions WHERE id = $1') {
+      return { rows: tables.transactions.filter((t) => t.id === Number(params[0])).map(cloneRow) }
+    }
+    if (q === 'SELECT * FROM transactions WHERE idempotency_key = $1 LIMIT 1') {
+      return { rows: tables.transactions.filter((t) => t.idempotency_key === params[0]).slice(0, 1).map(cloneRow) }
+    }
+    if (q.startsWith('SELECT id FROM transactions WHERE customer_id = $1 AND tx_type = $2')) {
+      return {
+        rows: tables.transactions
+          .filter(
+            (t) =>
+              t.customer_id === Number(params[0]) &&
+              t.tx_type === params[1] &&
+              Number(t.amount) === Number(params[2]) &&
+              t.description === params[3] &&
+              t.confirmation_status === 'confirmed' &&
+              new Date(t.created_at) >= new Date(params[4]),
+          )
+          .slice(0, 1)
+          .map(cloneRow),
+      }
+    }
+    if (q.startsWith('INSERT INTO transactions')) {
+      let row
+      if (q.includes("'manual', 'confirmed', TRUE")) {
+        row = {
+          id: seq.transactions++,
+          customer_id: Number(params[0]),
+          tx_type: params[1],
+          amount: params[2],
+          description: params[3],
+          tx_date: params[4],
+          tx_time: params[5],
+          created_at: params[6],
+          entry_source: 'manual',
+          confirmation_status: 'confirmed',
+          reference_tx_id: null,
+          idempotency_key: null,
+          is_demo: true,
+        }
+      } else {
+        row = {
+          id: seq.transactions++,
+          customer_id: Number(params[0]),
+          tx_type: params[1],
+          amount: params[2],
+          description: params[3],
+          tx_date: params[4],
+          tx_time: params[5],
+          created_at: params[6],
+          entry_source: params[7],
+          confirmation_status: params[8],
+          reference_tx_id: params[9] ? Number(params[9]) : null,
+          idempotency_key: params[10] || null,
+          is_demo: Boolean(params[11]),
+        }
+      }
+      tables.transactions.push(row)
+      return { rows: [cloneRow(row)] }
+    }
+    if (q === "UPDATE transactions SET confirmation_status = 'confirmed' WHERE id = $1 RETURNING *") {
+      const tx = tables.transactions.find((t) => t.id === Number(params[0]))
+      tx.confirmation_status = 'confirmed'
+      return { rows: [cloneRow(tx)] }
+    }
+    if (q === "UPDATE transactions SET confirmation_status = 'rejected' WHERE id = $1 RETURNING *") {
+      const tx = tables.transactions.find((t) => t.id === Number(params[0]))
+      tx.confirmation_status = 'rejected'
+      return { rows: [cloneRow(tx)] }
+    }
+    if (q.startsWith('SELECT t.*, c.full_name AS customer_name, c.credit_limit FROM transactions t')) {
+      return {
+        rows: tables.transactions
+          .filter((t) => t.confirmation_status === 'confirmed')
+          .map((t) => {
+            const c = tables.customers.find((cu) => cu.id === t.customer_id)
+            return { ...t, customer_name: c?.full_name, credit_limit: c?.credit_limit }
+          }),
+      }
+    }
+    if (q.startsWith('SELECT t.id, t.amount, c.full_name, c.credit_limit FROM transactions t')) {
+      return {
+        rows: tables.transactions
+          .filter((t) => t.confirmation_status === 'confirmed' && t.tx_type === 'credit')
+          .sort((a, b) => b.id - a.id)
+          .slice(0, 50)
+          .map((t) => {
+            const c = tables.customers.find((cu) => cu.id === t.customer_id)
+            return { id: t.id, amount: t.amount, full_name: c?.full_name, credit_limit: c?.credit_limit }
+          }),
+      }
+    }
+    if (q.startsWith('SELECT t.*, c.full_name AS customer_name FROM transactions t')) {
+      let rows = [...tables.transactions]
+      if (q.includes("WHERE t.confirmation_status = 'confirmed'")) {
+        rows = rows.filter((t) => t.confirmation_status === 'confirmed')
+      } else if (q.includes("WHERE t.customer_id = $1 AND t.confirmation_status = 'confirmed'")) {
+        rows = rows.filter((t) => t.customer_id === Number(params[0]) && t.confirmation_status === 'confirmed')
+      } else if (q.includes('WHERE t.customer_id = $1') && !q.includes('LIMIT')) {
+        rows = rows.filter((t) => t.customer_id === Number(params[0]))
+      } else if (q.includes('LIMIT')) {
+        const limit = Number(params[params.length - 1])
+        let pIdx = 0
+        if (q.includes('t.customer_id = $')) rows = rows.filter((t) => t.customer_id === Number(params[pIdx++]))
+        if (q.includes('t.tx_type = $')) rows = rows.filter((t) => t.tx_type === params[pIdx++])
+        if (q.includes('t.confirmation_status = $')) rows = rows.filter((t) => t.confirmation_status === params[pIdx++])
+        rows = rows
+          .sort((a, b) => (b.tx_date > a.tx_date ? 1 : b.tx_date < a.tx_date ? -1 : b.id - a.id))
+          .slice(0, limit)
+      }
+      rows = rows.sort((a, b) => (b.tx_date > a.tx_date ? 1 : b.tx_date < a.tx_date ? -1 : b.id - a.id))
+      return {
+        rows: rows.map((t) => {
+          const c = tables.customers.find((cu) => cu.id === t.customer_id)
+          return { ...t, customer_name: c?.full_name }
+        }),
+      }
+    }
+
+    // payments
+    if (q === 'SELECT id FROM payments WHERE transaction_id = $1 LIMIT 1') {
+      return { rows: tables.payments.filter((p) => p.transaction_id === Number(params[0])).slice(0, 1) }
+    }
+    if (q.startsWith('INSERT INTO payments')) {
+      const row = q.includes("'cash', $4, TRUE")
+        ? {
+            id: seq.payments++,
+            customer_id: Number(params[0]),
+            transaction_id: Number(params[1]),
+            amount: params[2],
+            payment_method: 'cash',
+            notes: params[3],
+            is_demo: true,
+            created_at: params[4],
+          }
+        : {
+            id: seq.payments++,
+            customer_id: Number(params[0]),
+            transaction_id: Number(params[1]),
+            amount: params[2],
+            payment_method: params[3],
+            notes: params[4],
+            is_demo: params[5],
+            created_at: params[6],
+          }
+      tables.payments.push(row)
+      return { rows: [cloneRow(row)] }
+    }
+
+    // message_logs
+    if (q === 'SELECT COUNT(*) AS cnt FROM message_logs') {
+      return { rows: [{ cnt: tables.message_logs.length }] }
+    }
+    if (q === "SELECT COUNT(*) AS cnt FROM message_logs WHERE status = 'submitted'") {
+      return { rows: [{ cnt: tables.message_logs.filter((m) => m.status === 'submitted').length }] }
+    }
+    if (q === "SELECT COUNT(*) AS cnt FROM message_logs WHERE status IN ('delivered', 'read')") {
+      return {
+        rows: [{ cnt: tables.message_logs.filter((m) => ['delivered', 'read'].includes(m.status)).length }],
+      }
+    }
+    if (q === "SELECT COUNT(*) AS cnt FROM message_logs WHERE status = 'failed'") {
+      return { rows: [{ cnt: tables.message_logs.filter((m) => m.status === 'failed').length }] }
+    }
+    if (q === 'SELECT created_at FROM message_logs ORDER BY created_at DESC LIMIT 1') {
+      const sorted = [...tables.message_logs].sort((a, b) => new Date(b.created_at) - new Date(a.created_at))
+      return { rows: sorted.slice(0, 1).map(cloneRow) }
+    }
+    if (q.startsWith('SELECT m.*, c.full_name AS customer_name FROM message_logs m')) {
+      const sorted = [...tables.message_logs].sort((a, b) => b.id - a.id).slice(0, 100)
+      return {
+        rows: sorted.map((m) => ({
+          ...m,
+          customer_name: tables.customers.find((c) => c.id === m.customer_id)?.full_name,
+        })),
+      }
+    }
+    if (q.startsWith("SELECT * FROM message_logs WHERE dedup_key = $1 AND status IN ('queued'")) {
+      return {
+        rows: tables.message_logs
+          .filter(
+            (m) =>
+              m.dedup_key === params[0] && ['queued', 'submitted', 'delivered', 'read'].includes(m.status),
+          )
+          .slice(0, 1)
+          .map(cloneRow),
+      }
+    }
+    if (q.startsWith("SELECT * FROM message_logs WHERE status = 'failed'")) {
+      const rows = tables.message_logs.filter(
+        (m) => m.status === 'failed' && (params.length ? m.id === Number(params[0]) : true),
+      )
+      return { rows: rows.map(cloneRow) }
+    }
+    if (q === 'SELECT * FROM message_logs WHERE provider_message_id = $1 LIMIT 1') {
+      return {
+        rows: tables.message_logs
+          .filter((m) => m.provider_message_id === params[0])
+          .slice(0, 1)
+          .map(cloneRow),
+      }
+    }
+    if (q.startsWith('INSERT INTO message_logs')) {
+      const row = {
+        id: seq.message_logs++,
+        customer_id: Number(params[0]),
+        transaction_id: params[1] ? Number(params[1]) : null,
+        channel: 'ultramsg',
+        message_type: params[2],
+        recipient_phone: params[3],
+        message_body: params[4],
+        provider_message_id: null,
+        status: 'queued',
+        error_message: null,
+        retry_count: 0,
+        dedup_key: params[5],
+        created_at: params[6],
+        updated_at: params[6],
+      }
+      tables.message_logs.push(row)
+      return { rows: [cloneRow(row)] }
+    }
+    if (q.startsWith('UPDATE message_logs SET status = \'queued\'')) {
+      const m = tables.message_logs.find((r) => r.id === Number(params[1]))
+      m.status = 'queued'
+      m.error_message = null
+      m.retry_count += 1
+      m.updated_at = params[0]
+      return { rows: [cloneRow(m)] }
+    }
+    if (q.startsWith('UPDATE message_logs SET status = \'failed\'')) {
+      const m = tables.message_logs.find((r) => r.id === Number(params[2]))
+      m.status = 'failed'
+      m.error_message = params[0]
+      m.updated_at = params[1]
+      return { rows: [cloneRow(m)] }
+    }
+    if (q.startsWith('UPDATE message_logs SET status = $1, provider_message_id')) {
+      const m = tables.message_logs.find((r) => r.id === Number(params[4]))
+      m.status = params[0]
+      if (params[1] !== null && params[1] !== undefined) m.provider_message_id = params[1]
+      m.error_message = params[2]
+      m.updated_at = params[3]
+      return { rows: [cloneRow(m)] }
+    }
+    if (q === 'UPDATE message_logs SET status = $1, updated_at = $2 WHERE id = $3 RETURNING *') {
+      const m = tables.message_logs.find((r) => r.id === Number(params[2]))
+      m.status = params[0]
+      m.updated_at = params[1]
+      return { rows: [cloneRow(m)] }
+    }
+
+    // audit_logs & ai_activity_logs
+    if (q.startsWith('INSERT INTO audit_logs')) {
+      const row = {
+        id: seq.audit_logs++,
+        entity_type: params[0],
+        entity_id: params[1],
+        action: params[2],
+        actor: params[3],
+        details_json: params[4],
+        created_at: params[5],
+      }
+      tables.audit_logs.push(row)
+      return { rows: [cloneRow(row)] }
+    }
+    if (q.startsWith('SELECT * FROM audit_logs ORDER BY')) {
+      return {
+        rows: [...tables.audit_logs].sort((a, b) => b.id - a.id).slice(0, Number(params[0])).map(cloneRow),
+      }
+    }
+    if (q.startsWith('INSERT INTO ai_activity_logs')) {
+      const row = {
+        id: seq.ai_activity_logs++,
+        feature: params[0],
+        input_summary: params[1],
+        output_summary: params[2],
+        model_used: params[3],
+        status: params[4],
+        created_at: params[5],
+      }
+      tables.ai_activity_logs.push(row)
+      return { rows: [cloneRow(row)] }
+    }
+    if (q.startsWith('SELECT * FROM ai_activity_logs ORDER BY')) {
+      return {
+        rows: [...tables.ai_activity_logs]
+          .sort((a, b) => b.id - a.id)
+          .slice(0, Number(params[0]))
+          .map(cloneRow),
+      }
+    }
+
+    // pending_voice_sessions
+    if (q.startsWith('INSERT INTO pending_voice_sessions')) {
+      const row = {
+        id: seq.pending_voice_sessions++,
+        session_token: params[0],
+        transcript: params[1],
+        output_language: params[2],
+        customer_name: params[3],
+        tx_type: params[4],
+        amount: params[5],
+        description: params[6],
+        status: 'awaiting_phone',
+        created_customer_id: null,
+        created_at: params[7],
+      }
+      tables.pending_voice_sessions.push(row)
+      return { rows: [cloneRow(row)] }
+    }
+    if (q === 'SELECT * FROM pending_voice_sessions WHERE session_token = $1 LIMIT 1') {
+      return {
+        rows: tables.pending_voice_sessions
+          .filter((s) => s.session_token === params[0])
+          .slice(0, 1)
+          .map(cloneRow),
+      }
+    }
+    if (q.startsWith("UPDATE pending_voice_sessions SET created_customer_id = $1, status = 'ready_for_confirmation'")) {
+      const s = tables.pending_voice_sessions.find((r) => r.id === Number(params[1]))
+      s.created_customer_id = Number(params[0])
+      s.status = 'ready_for_confirmation'
+      return { rows: [cloneRow(s)] }
+    }
+    if (q.startsWith("UPDATE pending_voice_sessions SET status = 'cancelled'")) {
+      const s = tables.pending_voice_sessions.find((r) => r.id === Number(params[0]))
+      s.status = 'cancelled'
+      return { rows: [cloneRow(s)] }
+    }
+    if (q.startsWith("UPDATE pending_voice_sessions SET status = 'completed'")) {
+      const s = tables.pending_voice_sessions.find((r) => r.id === Number(params[0]))
+      s.status = 'completed'
+      return { rows: [cloneRow(s)] }
+    }
+
+    throw new Error(`Unhandled mock SQL query: ${q}`)
+  }
+
+  return {
+    tables,
+    query,
+    async withTransaction(fn) {
+      const snapshot = JSON.stringify(tables)
+      const seqSnap = { ...seq }
+      try {
+        return await fn({ query })
+      } catch (err) {
+        const restored = JSON.parse(snapshot)
+        for (const k of Object.keys(tables)) tables[k] = restored[k]
+        Object.assign(seq, seqSnap)
+        throw err
+      }
+    },
+  }
+}
+
+async function startTestServer() {
+  const db = createInMemoryDb()
+  await seedInitialData(db)
+  const server = createAppServer(db)
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const { port } = server.address()
+  return {
+    db,
+    baseUrl: `http://127.0.0.1:${port}`,
+    close: () => new Promise((resolve) => server.close(resolve)),
+  }
+}
+
+test('health, seed demo customers, and Shahmeer balance formula', async () => {
+  const srv = await startTestServer()
+  try {
+    const rootRes = await fetch(`${srv.baseUrl}/`)
+    assert.equal(rootRes.status, 200)
+    assert.equal((await rootRes.json()).health, '/api/health')
+
+    const h = await (await fetch(`${srv.baseUrl}/api/health`)).json()
+    assert.equal(h.status, 'ok')
+    assert.equal(h.brand, 'AL JANNAT STORE')
+
+    const dash = await (await fetch(`${srv.baseUrl}/api/dashboard/summary`)).json()
+    assert.equal(dash.total_customers, 5)
+    assert.equal(dash.has_demo_data, true)
+    assert.equal(dash.daily_chart.length, 7)
+
+    const custs = await (await fetch(`${srv.baseUrl}/api/customers`)).json()
+    const shahmeer = custs.find((c) => c.full_name === 'Shahmeer')
+    assert.equal(shahmeer.current_balance, 2080)
+  } finally {
+    await srv.close()
+  }
+})
+
+test('customer validation: English, Urdu, shared names, and duplicate phone guard', async () => {
+  const srv = await startTestServer()
+  try {
+    const emptyRes = await fetch(`${srv.baseUrl}/api/customers`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ full_name: '   ', phone_number: '03009998877' }),
+    })
+    assert.equal(emptyRes.status, 422)
+
+    const engRes = await fetch(`${srv.baseUrl}/api/customers`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ full_name: 'M. Ali-Khan Jr.', phone_number: '03009998877' }),
+    })
+    assert.equal(engRes.status, 201)
+    assert.equal((await engRes.json()).full_name, 'M. Ali-Khan Jr.')
+
+    const urduRes = await fetch(`${srv.baseUrl}/api/customers`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ full_name: 'محمد ساجد', phone_number: '03119998877' }),
+    })
+    assert.equal(urduRes.status, 201)
+    assert.equal((await urduRes.json()).full_name, 'محمد ساجد')
+
+    const sharedName = await fetch(`${srv.baseUrl}/api/customers`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ full_name: 'Shahmeer', phone_number: '03229998877' }),
+    })
+    assert.equal(sharedName.status, 201)
+
+    const dupPhone = await fetch(`${srv.baseUrl}/api/customers`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ full_name: 'Other Person', phone_number: '03229998877' }),
+    })
+    assert.equal(dupPhone.status, 409)
+  } finally {
+    await srv.close()
+  }
+})
+
+test('pending AI transactions, confirm, reject, and reversals', async () => {
+  const srv = await startTestServer()
+  try {
+    // Pending transaction must NOT affect balance
+    const pendingRes = await fetch(`${srv.baseUrl}/api/transactions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        customer_id: 2,
+        tx_type: 'credit',
+        amount: 750,
+        description: 'Voice draft',
+        entry_source: 'voice',
+        confirmation_status: 'pending',
+      }),
+    })
+    assert.equal(pendingRes.status, 201)
+    const pendingTx = await pendingRes.json()
+    const aqibBefore = await (await fetch(`${srv.baseUrl}/api/customers/2`)).json()
+    assert.equal(aqibBefore.current_balance, 5700)
+
+    // Confirm updates balance
+    const confRes = await fetch(`${srv.baseUrl}/api/transactions/${pendingTx.id}/confirm?send_whatsapp=false`, {
+      method: 'POST',
+    })
+    assert.equal(confRes.status, 200)
+    const aqibAfter = await (await fetch(`${srv.baseUrl}/api/customers/2`)).json()
+    assert.equal(aqibAfter.current_balance, 6450)
+
+    // Reverse cancels amount while preserving original entry
+    const revRes = await fetch(`${srv.baseUrl}/api/transactions/${pendingTx.id}/reverse`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reason: 'Entered wrong amount' }),
+    })
+    assert.equal(revRes.status, 201)
+    const aqibFinal = await (await fetch(`${srv.baseUrl}/api/customers/2`)).json()
+    assert.equal(aqibFinal.current_balance, 5700)
+  } finally {
+    await srv.close()
+  }
+})
+
+test('UltraMsg URL normalization, honest status, consent, and webhook verification', async () => {
+  const prevInst = process.env.ULTRAMSG_INSTANCE_ID
+  const prevTok = process.env.ULTRAMSG_TOKEN
+  const prevUrl = process.env.ULTRAMSG_BASE_URL
+  const prevHook = process.env.ULTRAMSG_WEBHOOK_SECRET
+  const origFetch = globalThis.fetch
+
+  process.env.ULTRAMSG_INSTANCE_ID = 'instance198832'
+  process.env.ULTRAMSG_TOKEN = 'secret_tok'
+  process.env.ULTRAMSG_BASE_URL = 'https://api.ultramsg.com/instance198832/'
+  process.env.ULTRAMSG_WEBHOOK_SECRET = 'hook_sec'
+
+  assert.equal(getUltramsgInstanceBaseUrl(), 'https://api.ultramsg.com/instance198832')
+  const msg = buildMessageText('new_credit', { full_name: 'Shahmeer' }, 3080, 1580)
+  assert.ok(msg.includes('Rs. 1,580'))
+  assert.ok(msg.includes('Rs. 3,080'))
+
+  const srv = await startTestServer()
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes('api.ultramsg.com')) {
+      return new Response(JSON.stringify({ sent: 'true', id: 'um_node_101' }), { status: 200 })
+    }
+    return origFetch(url, init)
+  }
+
+  try {
+    const r = await origFetch(`${srv.baseUrl}/api/whatsapp/send-reminder`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ customer_id: 1 }),
+    })
+    assert.equal(r.status, 200)
+    const body = await r.json()
+    assert.equal(body.status, 'submitted')
+    assert.equal(body.provider_message_id, 'um_node_101')
+
+    const badHook = await origFetch(`${srv.baseUrl}/api/whatsapp/webhook?secret=wrong`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: 'um_node_101', ack: 2 }),
+    })
+    assert.equal(badHook.status, 403)
+
+    const okHook = await origFetch(`${srv.baseUrl}/api/whatsapp/webhook?secret=hook_sec`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: 'um_node_101', ack: 2 }),
+    })
+    assert.equal(okHook.status, 200)
+    assert.equal((await okHook.json()).status, 'delivered')
+
+    // Hassan (id=4) has whatsapp_consent=false
+    const noConsent = await origFetch(`${srv.baseUrl}/api/whatsapp/send-reminder`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ customer_id: 4 }),
+    })
+    assert.equal(noConsent.status, 400)
+  } finally {
+    globalThis.fetch = origFetch
+    process.env.ULTRAMSG_INSTANCE_ID = prevInst ?? ''
+    process.env.ULTRAMSG_TOKEN = prevTok ?? ''
+    process.env.ULTRAMSG_BASE_URL = prevUrl ?? ''
+    process.env.ULTRAMSG_WEBHOOK_SECRET = prevHook ?? ''
+    await srv.close()
+  }
+})
+
+test('AI text parsing, rupay/pay fix, chatbot, and automatic voice new-customer workflow', async () => {
+  const prevOpenAI = process.env.OPENAI_API_KEY
+  process.env.OPENAI_API_KEY = '' // Test deterministic fallback first
+  const srv = await startTestServer()
+
+  try {
+    const p1 = await (
+      await fetch(`${srv.baseUrl}/api/ai/parse-text`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ command: 'Shahmeer ke account mein 500 rupay ka udhaar add karo.' }),
+      })
+    ).json()
+    assert.equal(p1.tx_type, 'credit')
+    assert.equal(p1.amount, 500)
+    assert.equal(p1.matched_customer.full_name, 'Shahmeer')
+
+    // Similar name Amir must NOT merge into Ammar
+    const p2 = await (
+      await fetch(`${srv.baseUrl}/api/ai/parse-text`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ command: 'Amir ke account mein 500 rupay udhaar add karo.' }),
+      })
+    ).json()
+    assert.equal(p2.matched_customer, null)
+    assert.equal(p2.customer_name_detected, 'Amir')
+
+    const chat = await (
+      await fetch(`${srv.baseUrl}/api/ai/chatbot`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ question: 'Shahmeer ka balance kitna hai?' }),
+      })
+    ).json()
+    assert.ok(chat.answer.includes('2,080') || chat.answer.includes('2080'))
+
+    // Now test mocked OpenAI STT + automatic voice new-customer flow
+    process.env.OPENAI_API_KEY = 'sk-test-node-mock'
+    setOpenAIClientFactory(() => ({
+      audio: {
+        transcriptions: {
+          create: async () => ({ text: 'Shuja ke account mein 1500 rupay udhaar add kar do.' }),
+        },
+      },
+    }))
+
+    const fd = new FormData()
+    fd.append('file', new Blob([Buffer.alloc(300, 1)], { type: 'audio/webm' }), 'voice.webm')
+    fd.append('output_language', 'roman_urdu')
+
+    const tvRes = await fetch(`${srv.baseUrl}/api/ai/transcribe-voice`, {
+      method: 'POST',
+      body: fd,
+    })
+    assert.equal(tvRes.status, 200)
+    const tv = await tvRes.json()
+    assert.equal(tv.needs_llm_extraction, false)
+    assert.equal(tv.draft.new_customer_required, true)
+    assert.equal(tv.draft.customer_name_detected, 'Shuja')
+    assert.equal(tv.draft.amount, 1500)
+    const token = tv.draft.pending_session_token
+
+    // Provide ONLY mobile number
+    const ccRes = await fetch(`${srv.baseUrl}/api/ai/voice-pending/${token}/complete-customer`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone_number: '03001234567' }),
+    })
+    assert.equal(ccRes.status, 200)
+    const resumed = await ccRes.json()
+    assert.equal(resumed.customer.full_name, 'Shuja')
+    assert.equal(resumed.customer.phone_number, '+923001234567')
+    assert.equal(resumed.customer.current_balance, 0)
+
+    // Idempotent retry
+    const ccRetry = await fetch(`${srv.baseUrl}/api/ai/voice-pending/${token}/complete-customer`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone_number: '03001234567' }),
+    })
+    assert.equal((await ccRetry.json()).customer.id, resumed.customer.id)
+
+    // Confirm transaction
+    const saveTx = await fetch(`${srv.baseUrl}/api/transactions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        customer_id: resumed.customer.id,
+        tx_type: resumed.tx_type,
+        amount: resumed.amount,
+        description: resumed.description,
+        entry_source: 'voice',
+        confirmation_status: 'confirmed',
+        send_whatsapp: false,
+      }),
+    })
+    assert.equal(saveTx.status, 201)
+    const shuja = await (await fetch(`${srv.baseUrl}/api/customers/${resumed.customer.id}`)).json()
+    assert.equal(shuja.current_balance, 1500)
+  } finally {
+    setOpenAIClientFactory(null)
+    process.env.OPENAI_API_KEY = prevOpenAI ?? ''
+    await srv.close()
+  }
+})
+
+test('ML analytics reports Insufficient Data honestly and supports demo mode', async () => {
+  const srv = await startTestServer()
+  try {
+    const mlLive = await (
+      await fetch(`${srv.baseUrl}/api/ml/analytics?allow_demo_models=false`)
+    ).json()
+    assert.equal(mlLive.segmentation.status, 'Insufficient Data')
+    assert.equal(mlLive.anomaly_detection.status, 'Insufficient Data')
+    assert.equal(mlLive.cash_flow_forecast.status, 'Insufficient Data')
+    assert.equal(mlLive.customer_assessments.length, 5)
+
+    const mlDemo = await (
+      await fetch(`${srv.baseUrl}/api/ml/analytics?allow_demo_models=true`)
+    ).json()
+    assert.equal(mlDemo.data_readiness.allow_demo_models, true)
+  } finally {
+    await srv.close()
+  }
+})
+
+test('db connection string normalizer handles Postgres variants and rejects SQLite', () => {
+  assert.equal(
+    normalizePgConnectionString('postgresql+psycopg://user:pass@host:5432/db'),
+    'postgresql://user:pass@host:5432/db',
+  )
+  assert.equal(
+    normalizePgConnectionString('postgres://user:pass@host:5432/db'),
+    'postgres://user:pass@host:5432/db',
+  )
+  assert.throws(() => normalizePgConnectionString('sqlite:///aljannat_credit.db'), /PostgreSQL/)
+  assert.throws(() => normalizePgConnectionString(''), /DATABASE_URL is required/)
+})
+
+test('transaction idempotency, 15s duplicate guard, customer patch, and audit logs', async () => {
+  const srv = await startTestServer()
+  try {
+    const patchRes = await fetch(`${srv.baseUrl}/api/customers/1`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ address: 'Lahore Gulberg III', credit_limit: 35000 }),
+    })
+    assert.equal(patchRes.status, 200)
+    const patched = await patchRes.json()
+    assert.equal(patched.address, 'Lahore Gulberg III')
+    assert.equal(patched.credit_limit, 35000)
+
+    const t1 = await fetch(`${srv.baseUrl}/api/transactions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        customer_id: 1,
+        tx_type: 'credit',
+        amount: 250,
+        description: 'Sugar 2kg',
+        entry_source: 'manual',
+        confirmation_status: 'confirmed',
+        idempotency_key: 'idem-tx-001',
+        send_whatsapp: false,
+      }),
+    })
+    assert.equal(t1.status, 201)
+    const tx1 = await t1.json()
+
+    // Same idempotency key returns existing transaction (201/idempotent without creating another row)
+    const t1Retry = await fetch(`${srv.baseUrl}/api/transactions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        customer_id: 1,
+        tx_type: 'credit',
+        amount: 250,
+        description: 'Sugar 2kg',
+        entry_source: 'manual',
+        confirmation_status: 'confirmed',
+        idempotency_key: 'idem-tx-001',
+        send_whatsapp: false,
+      }),
+    })
+    assert.equal((await t1Retry.json()).id, tx1.id)
+
+    // Different idempotency key within 15 seconds with same payload triggers duplicate guard (409)
+    const dup = await fetch(`${srv.baseUrl}/api/transactions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        customer_id: 1,
+        tx_type: 'credit',
+        amount: 250,
+        description: 'Sugar 2kg',
+        entry_source: 'manual',
+        confirmation_status: 'confirmed',
+        send_whatsapp: false,
+      }),
+    })
+    assert.equal(dup.status, 409)
+
+    const audits = await (await fetch(`${srv.baseUrl}/api/dashboard/audit-logs?limit=10`)).json()
+    assert.ok(Array.isArray(audits) && audits.length > 0)
+  } finally {
+    await srv.close()
+  }
+})
+
+test('UltraMsg pause-all, resume-all, and retry-failed workflow', async () => {
+  const prevInst = process.env.ULTRAMSG_INSTANCE_ID
+  const prevTok = process.env.ULTRAMSG_TOKEN
+  const prevUrl = process.env.ULTRAMSG_BASE_URL
+  process.env.ULTRAMSG_INSTANCE_ID = 'instance99999'
+  process.env.ULTRAMSG_TOKEN = 'test-token-123'
+  process.env.ULTRAMSG_BASE_URL = 'https://api.ultramsg.com'
+
+  let callCount = 0
+  const origFetch = globalThis.fetch
+  globalThis.fetch = async (url, opts) => {
+    if (String(url).startsWith('https://api.ultramsg.com/')) {
+      callCount += 1
+      if (callCount === 1) {
+        return new Response('Provider timeout', { status: 500 })
+      }
+      return new Response(JSON.stringify({ sent: 'true', id: 'wamid-retry-ok' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    }
+    return origFetch(url, opts)
+  }
+
+  const srv = await startTestServer()
+  try {
+    const failRes = await origFetch(`${srv.baseUrl}/api/whatsapp/send-reminder`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ customer_id: 1 }),
+    })
+    assert.equal(failRes.status, 200)
+    assert.equal((await failRes.json()).status, 'failed')
+
+    const pauseRes = await (
+      await origFetch(`${srv.baseUrl}/api/whatsapp/pause-all`, { method: 'POST' })
+    ).json()
+    assert.equal(pauseRes.pause_all_automated, true)
+
+    const resumeRes = await (
+      await origFetch(`${srv.baseUrl}/api/whatsapp/resume-all`, { method: 'POST' })
+    ).json()
+    assert.equal(resumeRes.pause_all_automated, false)
+
+    const retryRes = await (
+      await origFetch(`${srv.baseUrl}/api/whatsapp/retry-failed`, { method: 'POST' })
+    ).json()
+    assert.equal(retryRes.retried, 1)
+    assert.equal(retryRes.succeeded, 1)
+
+    const dashAfter = await (await origFetch(`${srv.baseUrl}/api/whatsapp/dashboard`)).json()
+    assert.equal(dashAfter.logs[0].status, 'submitted')
+    assert.equal(dashAfter.logs[0].provider_message_id, 'wamid-retry-ok')
+  } finally {
+    globalThis.fetch = origFetch
+    process.env.ULTRAMSG_INSTANCE_ID = prevInst ?? ''
+    process.env.ULTRAMSG_TOKEN = prevTok ?? ''
+    process.env.ULTRAMSG_BASE_URL = prevUrl ?? ''
+    await srv.close()
+  }
+})
+
+test('AI receipt vision, parse-voice, daily-report, and activity logs', async () => {
+  const prevOpenAI = process.env.OPENAI_API_KEY
+  process.env.OPENAI_API_KEY = 'sk-test-node-mock'
+  setOpenAIClientFactory(() => ({
+    audio: {
+      transcriptions: {
+        create: async () => ({ text: 'Aqib ne 750 rupay payment kar di.' }),
+      },
+    },
+    chat: {
+      completions: {
+        create: async ({ messages }) => {
+          const isVision = Array.isArray(messages?.[0]?.content)
+          if (isVision) {
+            return {
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify({
+                      customer_name: 'Shahmeer',
+                      items: [{ name: 'Basmati Rice', quantity: 2, price: 700 }],
+                      total_amount: 700,
+                      description: 'Grocery bill',
+                      confidence_note: 'Clear print',
+                    }),
+                  },
+                },
+              ],
+            }
+          }
+          return {
+            choices: [
+              {
+                message: {
+                  content: 'Daily summary generated with verified ledger figures.',
+                },
+              },
+            ],
+          }
+        },
+      },
+    },
+  }))
+
+  const srv = await startTestServer()
+  try {
+    const imgFd = new FormData()
+    imgFd.append('file', new Blob([Buffer.from('fake-png-bytes')], { type: 'image/png' }), 'bill.png')
+    const receiptRes = await fetch(`${srv.baseUrl}/api/ai/parse-receipt`, { method: 'POST', body: imgFd })
+    assert.equal(receiptRes.status, 200)
+    const receipt = await receiptRes.json()
+    assert.equal(receipt.total_amount, 700)
+    assert.equal(receipt.matched_customer.full_name, 'Shahmeer')
+    assert.equal(receipt.items.length, 1)
+
+    const voiceFd = new FormData()
+    voiceFd.append('file', new Blob([Buffer.alloc(300, 1)], { type: 'audio/webm' }), 'pay.webm')
+    const voiceRes = await fetch(`${srv.baseUrl}/api/ai/parse-voice`, { method: 'POST', body: voiceFd })
+    assert.equal(voiceRes.status, 200)
+    const voice = await voiceRes.json()
+    assert.equal(voice.tx_type, 'payment')
+    assert.equal(voice.amount, 750)
+    assert.equal(voice.matched_customer.full_name, 'Aqib')
+
+    const report = await (await fetch(`${srv.baseUrl}/api/ai/daily-report`)).json()
+    assert.equal(report.mode, 'openai_executive_report')
+    assert.ok(report.outstanding_balance >= 0)
+
+    const actLogs = await (await fetch(`${srv.baseUrl}/api/ai/activity-logs?limit=10`)).json()
+    assert.ok(Array.isArray(actLogs) && actLogs.length >= 3)
+  } finally {
+    setOpenAIClientFactory(null)
+    process.env.OPENAI_API_KEY = prevOpenAI ?? ''
+    await srv.close()
+  }
+})
+
+test('remaining frontend endpoints: customer ledger, AI status, voice cancel/complete, settings & bulk reminders', async () => {
+  const prevInst = process.env.ULTRAMSG_INSTANCE_ID
+  const prevTok = process.env.ULTRAMSG_TOKEN
+  const prevUrl = process.env.ULTRAMSG_BASE_URL
+  const prevOpenAI = process.env.OPENAI_API_KEY
+  process.env.ULTRAMSG_INSTANCE_ID = 'instance99999'
+  process.env.ULTRAMSG_TOKEN = 'test-token-123'
+  process.env.ULTRAMSG_BASE_URL = 'https://api.ultramsg.com'
+  process.env.OPENAI_API_KEY = 'sk-test-node-mock'
+
+  const origFetch = globalThis.fetch
+  globalThis.fetch = async (url, opts) => {
+    if (String(url).startsWith('https://api.ultramsg.com/')) {
+      return new Response(JSON.stringify({ sent: 'true', id: 'wamid-bulk-1' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    }
+    return origFetch(url, opts)
+  }
+
+  setOpenAIClientFactory(() => ({
+    audio: {
+      transcriptions: {
+        create: async () => ({ text: 'Bilal ke khate mein 600 rupay add karo.' }),
+      },
+    },
+  }))
+
+  const srv = await startTestServer()
+  try {
+    const custTx = await (await origFetch(`${srv.baseUrl}/api/customers/1/transactions`)).json()
+    assert.ok(Array.isArray(custTx) && custTx.length >= 4)
+
+    const aiStatus = await (await origFetch(`${srv.baseUrl}/api/ai/status`)).json()
+    assert.equal(aiStatus.openai_configured, true)
+
+    // Voice session cancel path
+    const fd1 = new FormData()
+    fd1.append('file', new Blob([Buffer.alloc(300, 1)], { type: 'audio/webm' }), 'c.webm')
+    const tv1 = await (
+      await origFetch(`${srv.baseUrl}/api/ai/transcribe-voice`, { method: 'POST', body: fd1 })
+    ).json()
+    const token1 = tv1.draft.pending_session_token
+    const cancelRes = await origFetch(`${srv.baseUrl}/api/ai/voice-pending/${token1}/cancel`, {
+      method: 'POST',
+    })
+    assert.equal(cancelRes.status, 200)
+    assert.equal((await cancelRes.json()).status, 'cancelled')
+
+    // Voice session mark-completed path
+    const fd2 = new FormData()
+    fd2.append('file', new Blob([Buffer.alloc(300, 1)], { type: 'audio/webm' }), 'd.webm')
+    const tv2 = await (
+      await origFetch(`${srv.baseUrl}/api/ai/transcribe-voice`, { method: 'POST', body: fd2 })
+    ).json()
+    const token2 = tv2.draft.pending_session_token
+    const markRes = await origFetch(`${srv.baseUrl}/api/ai/voice-pending/${token2}/mark-completed`, {
+      method: 'POST',
+    })
+    assert.equal(markRes.status, 200)
+    assert.equal((await markRes.json()).status, 'completed')
+
+    // PATCH /api/whatsapp/settings + bulk reminder queue
+    const patchSettings = await (
+      await origFetch(`${srv.baseUrl}/api/whatsapp/settings`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ daily_reminder_enabled: true, rate_limit_seconds: 0.5 }),
+      })
+    ).json()
+    assert.equal(patchSettings.daily_reminder_enabled, true)
+
+    const bulk = await (
+      await origFetch(`${srv.baseUrl}/api/whatsapp/send-all-reminders`, { method: 'POST' })
+    ).json()
+    assert.ok(bulk.sent >= 1)
+  } finally {
+    globalThis.fetch = origFetch
+    setOpenAIClientFactory(null)
+    process.env.ULTRAMSG_INSTANCE_ID = prevInst ?? ''
+    process.env.ULTRAMSG_TOKEN = prevTok ?? ''
+    process.env.ULTRAMSG_BASE_URL = prevUrl ?? ''
+    process.env.OPENAI_API_KEY = prevOpenAI ?? ''
+    await srv.close()
+  }
+})

@@ -1,0 +1,76 @@
+import http from 'node:http'
+import { getSettings } from './config.js'
+import { applyCors, HttpError, PureRouter, sendJson } from './http/router.js'
+import { registerAiRoutes } from './routes/ai.js'
+import { registerCustomerRoutes } from './routes/customers.js'
+import { registerDashboardRoutes } from './routes/dashboard.js'
+import { registerMlRoutes } from './routes/ml.js'
+import { registerTransactionRoutes } from './routes/transactions.js'
+import { registerWhatsappRoutes } from './routes/whatsapp.js'
+
+export function createAppServer(db) {
+  const router = new PureRouter()
+
+  router.get('/', async () => ({
+    status: 200,
+    body: {
+      status: 'ok',
+      service: 'AL JANNAT STORE — Pure Node.js API',
+      health: '/api/health',
+    },
+  }))
+
+  router.get('/api/health', async () => {
+    const s = getSettings()
+    return {
+      status: 200,
+      body: {
+        status: 'ok',
+        brand: 'AL JANNAT STORE',
+        timezone: s.APP_TIMEZONE,
+        currency: 'PKR (Rs.)',
+        openai_configured: s.openai_configured,
+        ultramsg_configured: s.ultramsg_configured,
+      },
+    }
+  })
+
+  registerDashboardRoutes(router, db)
+  registerCustomerRoutes(router, db)
+  registerTransactionRoutes(router, db)
+  registerWhatsappRoutes(router, db)
+  registerAiRoutes(router, db)
+  registerMlRoutes(router, db)
+
+  return http.createServer(async (req, res) => {
+    const settings = getSettings()
+    applyCors(req, res, settings.cors_origin_list)
+
+    if ((req.method || '').toUpperCase() === 'OPTIONS') {
+      res.writeHead(204)
+      res.end()
+      return
+    }
+
+    try {
+      const parsedUrl = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`)
+      const matched = router.match(req.method || 'GET', parsedUrl.pathname)
+      if (!matched) {
+        sendJson(res, 404, { detail: 'Not Found' })
+        return
+      }
+      const result = await matched.handler(req, {
+        params: matched.params,
+        query: parsedUrl.searchParams,
+      })
+      sendJson(res, result?.status ?? 200, result?.body ?? null)
+    } catch (err) {
+      if (err instanceof HttpError) {
+        sendJson(res, err.status, { detail: err.detail })
+      } else {
+        console.error('[Server Error]', err?.message || err)
+        sendJson(res, 500, { detail: 'Internal Server Error' })
+      }
+    }
+  })
+}
