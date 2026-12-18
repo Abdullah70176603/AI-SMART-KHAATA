@@ -235,20 +235,35 @@ export default function AIHubView({ customers, health, onRefresh }) {
           openAiSttCooldownUntilRef.current = Date.now() + 60000
         },
         uploadStt: async (fileBlob, fname, lang) => {
-          const fd = new FormData()
-          fd.append('file', fileBlob, fname)
-          fd.append('output_language', lang)
-          const res = await api.post('/api/ai/transcribe-voice', fd, { timeout: 18000 })
-          return res.data
+          const controller = new AbortController()
+          const abortTid = setTimeout(() => controller.abort(), 22000)
+          try {
+            const fd = new FormData()
+            fd.append('file', fileBlob, fname)
+            fd.append('output_language', lang)
+            const res = await api.post('/api/ai/transcribe-voice', fd, {
+              timeout: 22000,
+              signal: controller.signal,
+            })
+            return res.data
+          } finally {
+            clearTimeout(abortTid)
+          }
         },
         parseText: async (textCmd, lang) => {
           setProcessingStage('Parsing command & checking database...')
-          const res = await api.post(
-            '/api/ai/parse-text',
-            { command: textCmd, output_language: lang, source: 'voice' },
-            { timeout: 15000 },
-          )
-          return res.data
+          const controller = new AbortController()
+          const abortTid = setTimeout(() => controller.abort(), 15000)
+          try {
+            const res = await api.post(
+              '/api/ai/parse-text',
+              { command: textCmd, output_language: lang, source: 'voice' },
+              { timeout: 15000, signal: controller.signal },
+            )
+            return res.data
+          } finally {
+            clearTimeout(abortTid)
+          }
         },
       })
 

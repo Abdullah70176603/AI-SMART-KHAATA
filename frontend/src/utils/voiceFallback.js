@@ -46,7 +46,16 @@ export function shouldFallbackToBrowserSpeech(err) {
   const status = Number(err?.response?.status || err?.status || 0)
   if ([429, 503, 504].includes(status)) return true
   const msg = String(err?.message || '').toLowerCase()
-  return err?.code === 'ECONNABORTED' || msg.includes('timeout') || msg.includes('network error')
+  return (
+    err?.code === 'ECONNABORTED' ||
+    err?.code === 'ERR_CANCELED' ||
+    err?.name === 'CanceledError' ||
+    err?.name === 'AbortError' ||
+    msg.includes('timeout') ||
+    msg.includes('aborted') ||
+    msg.includes('canceled') ||
+    msg.includes('network error')
+  )
 }
 
 function appendUniqueSegment(baseText, nextSegment) {

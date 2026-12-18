@@ -21,9 +21,11 @@ export function registerAiRoutes(router, db) {
       status: 200,
       body: {
         openai_configured: s.openai_configured,
+        groq_configured: s.groq_configured,
+        stt_provider: s.stt_provider,
         text_model: s.OPENAI_TEXT_MODEL,
         vision_model: s.OPENAI_VISION_MODEL,
-        stt_model: s.OPENAI_STT_MODEL,
+        stt_model: s.groq_configured ? s.GROQ_STT_MODEL : s.OPENAI_STT_MODEL,
       },
     }
   })

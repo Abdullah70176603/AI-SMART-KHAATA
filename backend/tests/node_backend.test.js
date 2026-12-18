@@ -1572,3 +1572,50 @@ test('SpeechRecognition accumulator preserves long multi-session speech, short c
     (err) => err.capturedTranscript === 'شاہمیر کے 500 روپے ادھار',
   )
 })
+
+test('Groq Whisper low-latency STT primary path and AbortController cancellation fallback', async () => {
+  const prevGroq = process.env.GROQ_API_KEY
+  const prevOpenAI = process.env.OPENAI_API_KEY
+  const origFetch = globalThis.fetch
+  process.env.GROQ_API_KEY = 'gsk_test_groq_key'
+  process.env.OPENAI_API_KEY = ''
+
+  let calledUrl = ''
+  globalThis.fetch = async (url, opts) => {
+    if (String(url).includes('api.groq.com')) {
+      calledUrl = String(url)
+      return new Response(JSON.stringify({ text: 'Shahmeer ka 750 rupay udhaar add karo.' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    }
+    return origFetch(url, opts)
+  }
+
+  const srv = await startTestServer()
+  try {
+    const statusRes = await (await origFetch(`${srv.baseUrl}/api/ai/status`)).json()
+    assert.equal(statusRes.groq_configured, true)
+    assert.equal(statusRes.stt_provider, 'groq')
+    assert.equal(statusRes.stt_model, 'whisper-large-v3-turbo')
+
+    const fd = new FormData()
+    fd.append('file', new Blob([Buffer.alloc(350, 1)], { type: 'audio/webm' }), 'fast.webm')
+    fd.append('output_language', 'roman_urdu')
+    const sttRes = await origFetch(`${srv.baseUrl}/api/ai/transcribe-voice`, { method: 'POST', body: fd })
+    assert.equal(sttRes.status, 200)
+    const sttJson = await sttRes.json()
+    assert.equal(calledUrl, 'https://api.groq.com/openai/v1/audio/transcriptions')
+    assert.equal(sttJson.draft.amount, 750)
+    assert.equal(sttJson.draft.matched_customer.full_name, 'Shahmeer')
+
+    // AbortError / ERR_CANCELED triggers Browser Speech fallback cleanly
+    const abortErr = Object.assign(new Error('canceled'), { name: 'CanceledError', code: 'ERR_CANCELED' })
+    assert.equal(shouldFallbackToBrowserSpeech(abortErr), true)
+  } finally {
+    globalThis.fetch = origFetch
+    process.env.GROQ_API_KEY = prevGroq ?? ''
+    process.env.OPENAI_API_KEY = prevOpenAI ?? ''
+    await srv.close()
+  }
+})

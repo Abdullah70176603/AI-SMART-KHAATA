@@ -39,6 +39,8 @@ export function getSettings() {
   const OPENAI_TEXT_MODEL = (process.env.OPENAI_TEXT_MODEL || 'gpt-4o-mini').trim()
   const OPENAI_VISION_MODEL = (process.env.OPENAI_VISION_MODEL || 'gpt-4o-mini').trim()
   const OPENAI_STT_MODEL = (process.env.OPENAI_STT_MODEL || 'gpt-4o-mini-transcribe').trim()
+  const GROQ_API_KEY = (process.env.GROQ_API_KEY || '').trim()
+  const GROQ_STT_MODEL = (process.env.GROQ_STT_MODEL || 'whisper-large-v3-turbo').trim()
 
   const DATABASE_URL = (process.env.DATABASE_URL || '').trim()
   const APP_TIMEZONE = (process.env.APP_TIMEZONE || 'Asia/Karachi').trim()
@@ -59,12 +61,16 @@ export function getSettings() {
     OPENAI_TEXT_MODEL,
     OPENAI_VISION_MODEL,
     OPENAI_STT_MODEL,
+    GROQ_API_KEY,
+    GROQ_STT_MODEL,
     DATABASE_URL,
     APP_TIMEZONE,
     CORS_ORIGINS,
     PORT,
     cors_origin_list: [...corsSet],
     openai_configured: Boolean(OPENAI_API_KEY),
+    groq_configured: Boolean(GROQ_API_KEY),
+    stt_provider: GROQ_API_KEY ? 'groq' : OPENAI_API_KEY ? 'openai' : 'none',
   }
 }
 

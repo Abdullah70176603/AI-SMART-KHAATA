@@ -785,7 +785,17 @@ export async function extractTransactionFromText(
   }
 }
 
-async function callOpenAISttDirect({ apiKey, audioBuffer, filename, mimeType, model, language, prompt }) {
+async function callSttEndpointDirect({
+  endpointUrl = 'https://api.openai.com/v1/audio/transcriptions',
+  apiKey,
+  audioBuffer,
+  filename,
+  mimeType,
+  model,
+  language,
+  prompt,
+  timeoutMs = 14000,
+}) {
   const form = new FormData()
   const cleanMime = String(mimeType || 'audio/webm').split(';')[0].trim() || 'audio/webm'
   form.append('file', new Blob([audioBuffer], { type: cleanMime }), filename || 'voice.webm')
@@ -793,15 +803,15 @@ async function callOpenAISttDirect({ apiKey, audioBuffer, filename, mimeType, mo
   if (language) form.append('language', language)
   if (prompt) form.append('prompt', prompt)
 
-  const resp = await fetch('https://api.openai.com/v1/audio/transcriptions', {
+  const resp = await fetch(endpointUrl, {
     method: 'POST',
     headers: { Authorization: `Bearer ${apiKey}` },
     body: form,
-    signal: AbortSignal.timeout(14000),
+    signal: AbortSignal.timeout(timeoutMs),
   })
   const textBody = await resp.text()
   if (!resp.ok) {
-    let errMsg = `OpenAI STT HTTP ${resp.status}`
+    let errMsg = `STT HTTP ${resp.status}`
     let errCode = null
     let errType = null
     try {
@@ -822,16 +832,24 @@ async function callOpenAISttDirect({ apiKey, audioBuffer, filename, mimeType, mo
   return String(parsed.text || '').trim()
 }
 
+const MAX_VERCEL_AUDIO_BYTES = 4.2 * 1024 * 1024 // Vercel serverless body limit is 4.5 MB
+
 async function runStt(db, audioBuffer, filename, outputLanguage = 'roman_urdu', mimeType = 'audio/webm') {
   const settings = getSettings()
-  if (!settings.openai_configured) {
+  if (!settings.groq_configured && !settings.openai_configured) {
     throw new HttpError(
       503,
-      'OPENAI_API_KEY is not configured in environment variables. Add OPENAI_API_KEY to enable Voice STT or use AI Text Entry.',
+      'Neither GROQ_API_KEY nor OPENAI_API_KEY is configured in environment variables. Add one to enable Voice STT or use AI Text Entry.',
     )
   }
   if (!audioBuffer || audioBuffer.length < 100) {
     throw new HttpError(400, 'Audio recording is empty or too short.')
+  }
+  if (audioBuffer.length > MAX_VERCEL_AUDIO_BYTES) {
+    throw new HttpError(
+      413,
+      'Audio file exceeds 4.2 MB Vercel serverless limit. Please record a shorter clip or compress the audio.',
+    )
   }
 
   const tStart = performance.now()
@@ -845,6 +863,7 @@ async function runStt(db, audioBuffer, filename, outputLanguage = 'roman_urdu', 
 
   const configuredModel = settings.OPENAI_STT_MODEL || 'gpt-4o-mini-transcribe'
   const sttModel = configuredModel === 'whisper-1' ? 'gpt-4o-mini-transcribe' : configuredModel
+  const activeModel = settings.groq_configured ? settings.GROQ_STT_MODEL : sttModel
 
   let sttLanguage
   let sttPrompt
@@ -872,58 +891,97 @@ async function runStt(db, audioBuffer, filename, outputLanguage = 'roman_urdu', 
       })
       transcript = String(res.text || '').trim()
     } else {
-      try {
-        transcript = await callOpenAISttDirect({
-          apiKey: settings.OPENAI_API_KEY,
-          audioBuffer,
-          filename,
-          mimeType,
-          model: sttModel,
-          language: sttLanguage,
-          prompt: sttPrompt,
-        })
-      } catch (primaryErr) {
-        const status = Number(primaryErr?.status || 0)
-        if (status === 401 || status === 403) {
-          throw new HttpError(
-            503,
-            'OpenAI API authentication failed. Please verify OPENAI_API_KEY in Vercel environment variables.',
-          )
+      // 1. Low-latency Groq Whisper primary when GROQ_API_KEY is configured (~200-500ms)
+      let groqErr = null
+      if (settings.groq_configured) {
+        try {
+          transcript = await callSttEndpointDirect({
+            endpointUrl: 'https://api.groq.com/openai/v1/audio/transcriptions',
+            apiKey: settings.GROQ_API_KEY,
+            audioBuffer,
+            filename,
+            mimeType,
+            model: settings.GROQ_STT_MODEL || 'whisper-large-v3-turbo',
+            language: sttLanguage,
+            prompt: sttPrompt,
+            timeoutMs: 12000,
+          })
+        } catch (err) {
+          groqErr = err
+          if (!settings.openai_configured) {
+            const st = Number(err?.status || 0)
+            if (st === 401 || st === 403) {
+              throw new HttpError(503, 'Groq API authentication failed. Please verify GROQ_API_KEY.')
+            }
+            if (st === 429) {
+              throw new HttpError(429, `Groq STT HTTP 429: ${String(err?.message || 'rate limit exceeded').slice(0, 180)}`)
+            }
+            if (err?.name === 'TimeoutError' || err?.name === 'AbortError') {
+              throw new HttpError(504, 'Groq STT upstream timed out. Please try a shorter clip.')
+            }
+            throw err
+          }
         }
-        if (status === 429) {
-          const code = String(primaryErr?.code || '').toLowerCase()
-          const detailMsg =
-            code === 'insufficient_quota'
-              ? 'OpenAI API quota/billing exceeded (insufficient_quota). Please add credits or replace OPENAI_API_KEY in Vercel environment variables.'
-              : code === 'rate_limit_exceeded'
-                ? 'OpenAI STT rate limit exceeded (rate_limit_exceeded). Please wait a moment and retry.'
-                : `OpenAI STT HTTP 429 (${code || 'rate_limit'}): ${String(primaryErr?.message || 'quota or rate limit exceeded').slice(0, 180)}`
-          throw new HttpError(429, detailMsg)
-        }
-        if (primaryErr?.name === 'TimeoutError' || primaryErr?.name === 'AbortError') {
-          throw new HttpError(
-            504,
-            'Speech-to-text upstream timed out. Please speak a shorter command or use AI Text Entry.',
-          )
-        }
-        // Single fast fallback to whisper-1 only on model/server incompatibility (never after timeout/auth/429)
-        if (sttModel !== 'whisper-1') {
-          transcript = await callOpenAISttDirect({
+      }
+
+      // 2. OpenAI STT primary (when Groq not set) or fallback if Groq errored
+      if (!transcript && settings.openai_configured) {
+        try {
+          transcript = await callSttEndpointDirect({
+            endpointUrl: 'https://api.openai.com/v1/audio/transcriptions',
             apiKey: settings.OPENAI_API_KEY,
             audioBuffer,
             filename,
             mimeType,
-            model: 'whisper-1',
+            model: sttModel,
             language: sttLanguage,
             prompt: sttPrompt,
+            timeoutMs: 14000,
           })
-        } else {
-          throw primaryErr
+        } catch (primaryErr) {
+          const status = Number(primaryErr?.status || 0)
+          if (status === 401 || status === 403) {
+            throw new HttpError(
+              503,
+              'OpenAI API authentication failed. Please verify OPENAI_API_KEY in Vercel environment variables.',
+            )
+          }
+          if (status === 429) {
+            const code = String(primaryErr?.code || '').toLowerCase()
+            const detailMsg =
+              code === 'insufficient_quota'
+                ? 'OpenAI API quota/billing exceeded (insufficient_quota). Please add credits or replace OPENAI_API_KEY in Vercel environment variables.'
+                : code === 'rate_limit_exceeded'
+                  ? 'OpenAI STT rate limit exceeded (rate_limit_exceeded). Please wait a moment and retry.'
+                  : `OpenAI STT HTTP 429 (${code || 'rate_limit'}): ${String(primaryErr?.message || 'quota or rate limit exceeded').slice(0, 180)}`
+            throw new HttpError(429, detailMsg)
+          }
+          if (primaryErr?.name === 'TimeoutError' || primaryErr?.name === 'AbortError') {
+            throw new HttpError(
+              504,
+              'Speech-to-text upstream timed out. Please speak a shorter command or use AI Text Entry.',
+            )
+          }
+          if (sttModel !== 'whisper-1') {
+            transcript = await callSttEndpointDirect({
+              endpointUrl: 'https://api.openai.com/v1/audio/transcriptions',
+              apiKey: settings.OPENAI_API_KEY,
+              audioBuffer,
+              filename,
+              mimeType,
+              model: 'whisper-1',
+              language: sttLanguage,
+              prompt: sttPrompt,
+              timeoutMs: 14000,
+            })
+          } else {
+            throw groqErr || primaryErr
+          }
         }
       }
     }
   } catch (err) {
-    await logAi(db, 'voice', filename || 'audio', String(err?.message || err), sttModel, 'failed')
+    await logAi(db, 'voice', filename || 'audio', String(err?.message || err), activeModel, 'failed')
     if (err instanceof HttpError) throw err
     throw new HttpError(502, `Speech-to-text failed: ${String(err?.message || err).slice(0, 250)}`)
   }
