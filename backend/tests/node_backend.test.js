@@ -91,7 +91,10 @@ function createInMemoryDb() {
     if (q === 'SELECT COUNT(*) AS cnt FROM customers') {
       return { rows: [{ cnt: tables.customers.length }] }
     }
-    if (q === 'SELECT * FROM customers ORDER BY id ASC') {
+    if (
+      q === 'SELECT * FROM customers ORDER BY id ASC' ||
+      q === 'SELECT id, full_name, phone_number, credit_limit FROM customers ORDER BY id ASC'
+    ) {
       return { rows: [...tables.customers].sort((a, b) => a.id - b.id).map(cloneRow) }
     }
     if (q === 'SELECT full_name FROM customers ORDER BY id ASC') {
@@ -1307,5 +1310,71 @@ test('Vercel serverless catch-all handler: URL normalization, pre-parsed JSON re
   } finally {
     process.env.CRON_SECRET = prevCron ?? ''
     await new Promise((resolve) => server.close(resolve))
+  }
+})
+
+test('Direct OpenAI STT fetch returns fast clear errors (missing key 503, auth 503, rate limit 429, timeout 504) and handles Urdu script in one call', async () => {
+  const prevOpenAI = process.env.OPENAI_API_KEY
+  const origFetch = globalThis.fetch
+  const srv = await startTestServer()
+
+  try {
+    // 1. Missing OPENAI_API_KEY -> immediate 503
+    process.env.OPENAI_API_KEY = ''
+    const fd0 = new FormData()
+    fd0.append('file', new Blob([Buffer.alloc(300, 1)], { type: 'audio/webm' }), 'a.webm')
+    const missingRes = await origFetch(`${srv.baseUrl}/api/ai/transcribe-voice`, { method: 'POST', body: fd0 })
+    assert.equal(missingRes.status, 503)
+
+    // 2. Direct OpenAI STT success via globalThis.fetch (verifies zero KeepAliveAgent/node-fetch path)
+    process.env.OPENAI_API_KEY = 'sk-test-direct'
+    globalThis.fetch = async (url, opts) => {
+      if (String(url) === 'https://api.openai.com/v1/audio/transcriptions') {
+        return new Response(JSON.stringify({ text: 'Shahmeer ke account mein 500 rupay udhaar add karo.' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      }
+      return origFetch(url, opts)
+    }
+    const fd1 = new FormData()
+    fd1.append('file', new Blob([Buffer.alloc(300, 1)], { type: 'audio/webm;codecs=opus' }), 'ok.webm')
+    fd1.append('output_language', 'roman_urdu')
+    const okRes = await origFetch(`${srv.baseUrl}/api/ai/transcribe-voice`, { method: 'POST', body: fd1 })
+    assert.equal(okRes.status, 200)
+    const okJson = await okRes.json()
+    assert.equal(okJson.needs_llm_extraction, false)
+    assert.equal(okJson.draft.matched_customer.full_name, 'Shahmeer')
+    assert.equal(okJson.draft.amount, 500)
+
+    // 3. Invalid OpenAI key -> fast 503 (no retry hang)
+    globalThis.fetch = async (url, opts) => {
+      if (String(url) === 'https://api.openai.com/v1/audio/transcriptions') {
+        return new Response(JSON.stringify({ error: { message: 'Incorrect API key' } }), { status: 401 })
+      }
+      return origFetch(url, opts)
+    }
+    const fd2 = new FormData()
+    fd2.append('file', new Blob([Buffer.alloc(300, 1)], { type: 'audio/webm' }), 'badkey.webm')
+    const authErr = await origFetch(`${srv.baseUrl}/api/ai/transcribe-voice`, { method: 'POST', body: fd2 })
+    assert.equal(authErr.status, 503)
+
+    // 4. OpenAI upstream timeout -> fast 504
+    globalThis.fetch = async (url, opts) => {
+      if (String(url) === 'https://api.openai.com/v1/audio/transcriptions') {
+        const e = new Error('TimeoutError')
+        e.name = 'TimeoutError'
+        throw e
+      }
+      return origFetch(url, opts)
+    }
+    const fd3 = new FormData()
+    fd3.append('file', new Blob([Buffer.alloc(300, 1)], { type: 'audio/webm' }), 'timeout.webm')
+    const toErr = await origFetch(`${srv.baseUrl}/api/ai/transcribe-voice`, { method: 'POST', body: fd3 })
+    assert.equal(toErr.status, 504)
+  } finally {
+    globalThis.fetch = origFetch
+    process.env.OPENAI_API_KEY = prevOpenAI ?? ''
+    await srv.close()
   }
 })

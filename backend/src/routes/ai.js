@@ -77,6 +77,7 @@ export function registerAiRoutes(router, db) {
         file.buffer,
         file.filename || 'recording.webm',
         fields.output_language || 'roman_urdu',
+        file.mimeType || 'audio/webm',
       ),
     }
   })
@@ -92,6 +93,7 @@ export function registerAiRoutes(router, db) {
         file.buffer,
         file.filename || 'recording.webm',
         fields.output_language || 'roman_urdu',
+        file.mimeType || 'audio/webm',
       ),
     }
   })

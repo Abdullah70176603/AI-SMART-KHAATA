@@ -16,7 +16,13 @@ let _cachedKey = ''
 export function defaultOpenAIClientFactory(apiKey) {
   if (_cachedClient && _cachedKey === apiKey) return _cachedClient
   _cachedKey = apiKey
-  _cachedClient = new OpenAI({ apiKey, timeout: 25000 })
+  // Use Node's native fetch with zero implicit retries so Vercel serverless never hangs past 30s
+  _cachedClient = new OpenAI({
+    apiKey,
+    timeout: 12000,
+    maxRetries: 0,
+    fetch: globalThis.fetch,
+  })
   return _cachedClient
 }
 
@@ -69,11 +75,13 @@ async function logAi(db, feature, inputSummary, outputSummary, modelUsed, status
   )
 }
 
-export async function matchCustomer(db, nameHint) {
+export async function matchCustomer(db, nameHint, preloadedCustomers = null) {
   if (!nameHint) return null
   const rawHint = String(nameHint).trim()
   const hint = (URDU_NAME_ALIASES[rawHint] || rawHint).toLowerCase()
-  const { rows: customers } = await db.query(`SELECT * FROM customers ORDER BY id ASC`)
+  const customers = preloadedCustomers
+    ? preloadedCustomers
+    : (await db.query(`SELECT id, full_name, phone_number, credit_limit FROM customers ORDER BY id ASC`)).rows
   for (const c of customers) {
     const full = c.full_name.toLowerCase()
     const tokens = full.split(/\s+/)
@@ -91,7 +99,7 @@ export async function matchCustomer(db, nameHint) {
   return null
 }
 
-export async function ruleParseCommand(db, text) {
+export async function ruleParseCommand(db, text, preloadedCustomers = null) {
   const raw = String(text || '').trim()
   const normText = normalizeDigits(raw)
   let lower = normText.toLowerCase()
@@ -104,7 +112,9 @@ export async function ruleParseCommand(db, text) {
   const amtMatch = lower.match(/(?:rs\.?|pkr|rupay|rupees|روپے)?\s*([\d,]+(?:\.\d{1,2})?)/)
   const amount = amtMatch ? Number(amtMatch[1].replace(/,/g, '')) : null
 
-  const { rows: customers } = await db.query(`SELECT * FROM customers ORDER BY id ASC`)
+  const customers = preloadedCustomers
+    ? preloadedCustomers
+    : (await db.query(`SELECT id, full_name, phone_number, credit_limit FROM customers ORDER BY id ASC`)).rows
   let matched = null
   for (const c of customers) {
     const fullLower = c.full_name.toLowerCase()
@@ -333,22 +343,42 @@ export async function markPendingVoiceCompleted(db, sessionToken) {
 export async function extractTransactionFromText(
   db,
   commandText,
-  { source = 'text', outputLanguage = null } = {},
+  { source = 'text', outputLanguage = null, preloadedCustomers = null } = {},
 ) {
   const settings = getSettings()
   const text = String(commandText || '').trim()
   if (!text) throw new HttpError(400, 'Command text cannot be empty.')
 
-  const { rows: custRows } = await db.query(`SELECT full_name FROM customers ORDER BY id ASC`)
-  const customerNames = custRows.map((c) => c.full_name)
+  const customers = preloadedCustomers
+    ? preloadedCustomers
+    : (await db.query(`SELECT id, full_name, phone_number, credit_limit FROM customers ORDER BY id ASC`)).rows
+  const customerNames = customers.map((c) => c.full_name)
 
-  if (!settings.openai_configured) {
-    const parsed = await ruleParseCommand(db, text)
+  // Fast deterministic path: skip LLM latency (~4-5s) when rule parser already resolved cleanly
+  // and no cross-script translation (e.g. Urdu script -> Roman Urdu/English) is needed.
+  const localParsed = await ruleParseCommand(db, text, customers)
+  const hasUrduScript = /[\u0600-\u06FF]/.test(text)
+  const needsScriptTranslation =
+    (outputLanguage === 'roman_urdu' && hasUrduScript) ||
+    (outputLanguage === 'english' && hasUrduScript) ||
+    (outputLanguage === 'urdu' && !hasUrduScript)
+
+  const clearlyResolvedLocally =
+    !needsScriptTranslation &&
+    localParsed.customer_name_detected !== null &&
+    (localParsed.matched_customer !== null || localParsed.intent === 'transaction_draft') &&
+    (localParsed.amount !== null || localParsed.intent === 'balance_query')
+
+  if (!settings.openai_configured || clearlyResolvedLocally) {
     if (source === 'voice') {
-      await attachPendingCustomerSession(db, parsed, text, outputLanguage || 'roman_urdu')
+      await Promise.all([
+        attachPendingCustomerSession(db, localParsed, text, outputLanguage || 'roman_urdu'),
+        logAi(db, source, text, JSON.stringify(localParsed), 'fast-local-rule', 'success'),
+      ])
+    } else {
+      await logAi(db, source, text, JSON.stringify(localParsed), 'fast-local-rule', 'success')
     }
-    await logAi(db, source, text, JSON.stringify(parsed), 'rule-fallback', 'success')
-    return parsed
+    return localParsed
   }
 
   const client = getClient(settings.OPENAI_API_KEY)
@@ -384,7 +414,7 @@ export async function extractTransactionFromText(
       model: settings.OPENAI_TEXT_MODEL,
       response_format: { type: 'json_object' },
       temperature: 0,
-      max_tokens: 160,
+      max_tokens: 140,
       messages: [
         { role: 'system', content: systemPrompt },
         { role: 'user', content: text },
@@ -392,9 +422,13 @@ export async function extractTransactionFromText(
     })
     const rawJson = resp.choices?.[0]?.message?.content || '{}'
     const data = JSON.parse(rawJson)
-    const fallbackParsed = await ruleParseCommand(db, text)
-    const detectedName = data.customer_name || fallbackParsed.customer_name_detected
-    const matched = await matchCustomer(db, detectedName)
+    const detectedName = data.customer_name || localParsed.customer_name_detected
+    const matched =
+      localParsed.matched_customer &&
+      detectedName &&
+      localParsed.matched_customer.full_name.toLowerCase() === String(detectedName).trim().toLowerCase()
+        ? localParsed.matched_customer
+        : await matchCustomer(db, detectedName, customers)
     const result = {
       intent: data.intent || 'transaction_draft',
       tx_type: data.tx_type ?? null,
@@ -407,32 +441,70 @@ export async function extractTransactionFromText(
       mode: 'openai',
     }
     if (source === 'voice') {
-      await attachPendingCustomerSession(
-        db,
-        result,
-        result.formatted_transcript,
-        outputLanguage || 'roman_urdu',
-      )
+      await Promise.all([
+        attachPendingCustomerSession(
+          db,
+          result,
+          result.formatted_transcript,
+          outputLanguage || 'roman_urdu',
+        ),
+        logAi(db, source, text, JSON.stringify(result), settings.OPENAI_TEXT_MODEL, 'success'),
+      ])
+    } else {
+      await logAi(db, source, text, JSON.stringify(result), settings.OPENAI_TEXT_MODEL, 'success')
     }
-    await logAi(db, source, text, JSON.stringify(result), settings.OPENAI_TEXT_MODEL, 'success')
     return result
   } catch (err) {
-    const parsed = await ruleParseCommand(db, text)
+    localParsed.openai_fallback_reason = String(err?.message || err).slice(0, 200)
     if (source === 'voice') {
-      await attachPendingCustomerSession(db, parsed, text, outputLanguage || 'roman_urdu')
+      await Promise.all([
+        attachPendingCustomerSession(db, localParsed, text, outputLanguage || 'roman_urdu'),
+        logAi(db, source, text, JSON.stringify(localParsed), 'rule-fallback', 'fallback'),
+      ])
+    } else {
+      await logAi(db, source, text, JSON.stringify(localParsed), 'rule-fallback', 'fallback')
     }
-    parsed.openai_fallback_reason = String(err?.message || err).slice(0, 200)
-    await logAi(db, source, text, JSON.stringify(parsed), 'rule-fallback', 'fallback')
-    return parsed
+    return localParsed
   }
 }
 
-async function runStt(db, audioBuffer, filename, outputLanguage = 'roman_urdu') {
+async function callOpenAISttDirect({ apiKey, audioBuffer, filename, mimeType, model, language, prompt }) {
+  const form = new FormData()
+  const cleanMime = String(mimeType || 'audio/webm').split(';')[0].trim() || 'audio/webm'
+  form.append('file', new Blob([audioBuffer], { type: cleanMime }), filename || 'voice.webm')
+  form.append('model', model)
+  if (language) form.append('language', language)
+  if (prompt) form.append('prompt', prompt)
+
+  const resp = await fetch('https://api.openai.com/v1/audio/transcriptions', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${apiKey}` },
+    body: form,
+    signal: AbortSignal.timeout(14000),
+  })
+  const textBody = await resp.text()
+  if (!resp.ok) {
+    let errMsg = `OpenAI STT HTTP ${resp.status}`
+    try {
+      const parsed = JSON.parse(textBody)
+      if (parsed?.error?.message) errMsg = `${resp.status} ${parsed.error.message}`
+    } catch {
+      if (textBody) errMsg = `${resp.status} ${textBody.slice(0, 200)}`
+    }
+    const err = new Error(errMsg)
+    err.status = resp.status
+    throw err
+  }
+  const parsed = JSON.parse(textBody || '{}')
+  return String(parsed.text || '').trim()
+}
+
+async function runStt(db, audioBuffer, filename, outputLanguage = 'roman_urdu', mimeType = 'audio/webm') {
   const settings = getSettings()
   if (!settings.openai_configured) {
     throw new HttpError(
       503,
-      'OPENAI_API_KEY is not configured in .env. Please add your OpenAI key to use voice transcription.',
+      'OPENAI_API_KEY is not configured in environment variables. Add OPENAI_API_KEY to enable Voice STT or use AI Text Entry.',
     )
   }
   if (!audioBuffer || audioBuffer.length < 100) {
@@ -440,9 +512,10 @@ async function runStt(db, audioBuffer, filename, outputLanguage = 'roman_urdu') 
   }
 
   const tStart = performance.now()
-  const client = getClient(settings.OPENAI_API_KEY)
-  const { rows: custRows } = await db.query(`SELECT full_name FROM customers ORDER BY id ASC`)
-  const namesHint = custRows.map((c) => c.full_name).join(', ')
+  const { rows: customers } = await db.query(
+    `SELECT id, full_name, phone_number, credit_limit FROM customers ORDER BY id ASC`,
+  )
+  const namesHint = customers.map((c) => c.full_name).join(', ')
 
   let langMode = String(outputLanguage || 'roman_urdu').toLowerCase()
   if (!['roman_urdu', 'english', 'urdu'].includes(langMode)) langMode = 'roman_urdu'
@@ -450,51 +523,106 @@ async function runStt(db, audioBuffer, filename, outputLanguage = 'roman_urdu') 
   const configuredModel = settings.OPENAI_STT_MODEL || 'gpt-4o-mini-transcribe'
   const sttModel = configuredModel === 'whisper-1' ? 'gpt-4o-mini-transcribe' : configuredModel
 
-  const audioFile = await toFile(audioBuffer, filename || 'voice.webm')
-  const sttParams = { model: sttModel, file: audioFile }
-
+  let sttLanguage
+  let sttPrompt
   if (langMode === 'english') {
-    sttParams.language = 'en'
-    sttParams.prompt = `English retail khata command. Customers: ${namesHint}.`
+    sttLanguage = 'en'
+    sttPrompt = `English retail khata command. Customers: ${namesHint}.`
   } else if (langMode === 'urdu') {
-    sttParams.language = 'ur'
-    sttParams.prompt = `اردو کھاتہ کمانڈ۔ کسٹمرز: ${namesHint}۔`
+    sttLanguage = 'ur'
+    sttPrompt = `اردو کھاتہ کمانڈ۔ کسٹمرز: ${namesHint}۔`
   } else {
-    sttParams.prompt = `Roman Urdu only (Latin alphabet). Customers: ${namesHint}.`
+    sttPrompt = `Roman Urdu only (Latin alphabet). Customers: ${namesHint}.`
   }
 
   let transcript = ''
   try {
-    try {
-      const res = await client.audio.transcriptions.create(sttParams)
+    if (_clientFactory !== defaultOpenAIClientFactory) {
+      // Test mock path
+      const client = getClient(settings.OPENAI_API_KEY)
+      const audioFile = await toFile(audioBuffer, filename || 'voice.webm')
+      const res = await client.audio.transcriptions.create({
+        model: sttModel,
+        file: audioFile,
+        ...(sttLanguage ? { language: sttLanguage } : {}),
+        prompt: sttPrompt,
+      })
       transcript = String(res.text || '').trim()
-    } catch {
-      const fallbackParams = {
-        model: 'whisper-1',
-        file: await toFile(audioBuffer, filename || 'voice.webm'),
+    } else {
+      try {
+        transcript = await callOpenAISttDirect({
+          apiKey: settings.OPENAI_API_KEY,
+          audioBuffer,
+          filename,
+          mimeType,
+          model: sttModel,
+          language: sttLanguage,
+          prompt: sttPrompt,
+        })
+      } catch (primaryErr) {
+        const status = Number(primaryErr?.status || 0)
+        if (status === 401 || status === 403) {
+          throw new HttpError(
+            503,
+            'OpenAI API authentication failed. Please verify OPENAI_API_KEY in Vercel environment variables.',
+          )
+        }
+        if (status === 429) {
+          throw new HttpError(
+            429,
+            'OpenAI STT rate limit or quota exceeded. Please retry shortly or use AI Text Entry.',
+          )
+        }
+        if (primaryErr?.name === 'TimeoutError' || primaryErr?.name === 'AbortError') {
+          throw new HttpError(
+            504,
+            'Speech-to-text upstream timed out. Please speak a shorter command or use AI Text Entry.',
+          )
+        }
+        // Single fast fallback to whisper-1 only on model/server incompatibility (never after timeout/auth/429)
+        if (sttModel !== 'whisper-1') {
+          transcript = await callOpenAISttDirect({
+            apiKey: settings.OPENAI_API_KEY,
+            audioBuffer,
+            filename,
+            mimeType,
+            model: 'whisper-1',
+            language: sttLanguage,
+            prompt: sttPrompt,
+          })
+        } else {
+          throw primaryErr
+        }
       }
-      if (langMode === 'english') fallbackParams.language = 'en'
-      else if (langMode === 'urdu') fallbackParams.language = 'ur'
-      const res = await client.audio.transcriptions.create(fallbackParams)
-      transcript = String(res.text || '').trim()
     }
   } catch (err) {
     await logAi(db, 'voice', filename || 'audio', String(err?.message || err), sttModel, 'failed')
+    if (err instanceof HttpError) throw err
     throw new HttpError(502, `Speech-to-text failed: ${String(err?.message || err).slice(0, 250)}`)
   }
 
   const sttMs = Math.round(performance.now() - tStart)
-  return { transcript, langMode, sttMs }
+  return { transcript, langMode, sttMs, customers }
 }
 
-export async function transcribeVoiceOnly(db, audioBuffer, filename, outputLanguage = 'roman_urdu') {
-  const { transcript, langMode, sttMs } = await runStt(db, audioBuffer, filename, outputLanguage)
+export async function transcribeVoiceOnly(
+  db,
+  audioBuffer,
+  filename,
+  outputLanguage = 'roman_urdu',
+  mimeType = 'audio/webm',
+) {
+  const { transcript, langMode, sttMs, customers } = await runStt(
+    db,
+    audioBuffer,
+    filename,
+    outputLanguage,
+    mimeType,
+  )
   const hasUrduScript = /[\u0600-\u06FF]/.test(transcript)
 
-  const fast = await ruleParseCommand(db, transcript)
-  const scriptMatches = !(
-    ['roman_urdu', 'english'].includes(langMode) && hasUrduScript
-  )
+  const fast = await ruleParseCommand(db, transcript, customers)
+  const scriptMatches = !(['roman_urdu', 'english'].includes(langMode) && hasUrduScript)
   const resolvedLocally =
     Boolean(transcript) &&
     scriptMatches &&
@@ -506,26 +634,67 @@ export async function transcribeVoiceOnly(db, audioBuffer, filename, outputLangu
     fast.output_language = langMode
     fast.latency_ms = sttMs
     fast.mode = 'stt_fast_local_extract'
-    await attachPendingCustomerSession(db, fast, transcript, langMode)
-    await logAi(db, 'voice', transcript, JSON.stringify(fast), getSettings().OPENAI_STT_MODEL, 'success')
+    await Promise.all([
+      attachPendingCustomerSession(db, fast, transcript, langMode),
+      logAi(db, 'voice', transcript, JSON.stringify(fast), getSettings().OPENAI_STT_MODEL, 'success'),
+    ])
+    return {
+      transcript,
+      output_language: langMode,
+      stt_latency_ms: sttMs,
+      needs_llm_extraction: false,
+      draft: fast,
+    }
+  }
+
+  // Resolve in the same serverless invocation if transcript is non-empty, avoiding a 2nd Vercel HTTP round-trip
+  if (transcript) {
+    const extracted = await extractTransactionFromText(db, transcript, {
+      source: 'voice',
+      outputLanguage: langMode,
+      preloadedCustomers: customers,
+    })
+    const finalTranscript = extracted.formatted_transcript || transcript
+    extracted.transcript = finalTranscript
+    extracted.output_language = langMode
+    extracted.latency_ms = sttMs
+    return {
+      transcript: finalTranscript,
+      output_language: langMode,
+      stt_latency_ms: sttMs,
+      needs_llm_extraction: false,
+      draft: extracted,
+    }
   }
 
   return {
     transcript,
     output_language: langMode,
     stt_latency_ms: sttMs,
-    needs_llm_extraction: !resolvedLocally,
-    draft: resolvedLocally ? fast : null,
+    needs_llm_extraction: false,
+    draft: null,
   }
 }
 
-export async function transcribeAndExtractVoice(db, audioBuffer, filename, outputLanguage = 'roman_urdu') {
+export async function transcribeAndExtractVoice(
+  db,
+  audioBuffer,
+  filename,
+  outputLanguage = 'roman_urdu',
+  mimeType = 'audio/webm',
+) {
   const tStart = performance.now()
-  const { transcript, langMode, sttMs } = await runStt(db, audioBuffer, filename, outputLanguage)
+  const { transcript, langMode, sttMs, customers } = await runStt(
+    db,
+    audioBuffer,
+    filename,
+    outputLanguage,
+    mimeType,
+  )
   const hasUrduScript = /[\u0600-\u06FF]/.test(transcript)
 
   if (transcript && !(['roman_urdu', 'english'].includes(langMode) && hasUrduScript)) {
-    const fast = await ruleParseCommand(db, transcript)
+    const fast = await ruleParseCommand(db, transcript, customers)
     if (
       (fast.matched_customer !== null || fast.customer_name_detected !== null) &&
       (fast.amount !== null || fast.intent === 'balance_query')
@@ -534,8 +703,10 @@ export async function transcribeAndExtractVoice(db, audioBuffer, filename, outpu
       fast.output_language = langMode
       fast.latency_ms = sttMs
       fast.mode = 'stt_fast_local_extract'
-      await attachPendingCustomerSession(db, fast, transcript, langMode)
-      await logAi(db, 'voice', transcript, JSON.stringify(fast), getSettings().OPENAI_STT_MODEL, 'success')
+      await Promise.all([
+        attachPendingCustomerSession(db, fast, transcript, langMode),
+        logAi(db, 'voice', transcript, JSON.stringify(fast), getSettings().OPENAI_STT_MODEL, 'success'),
+      ])
       return fast
     }
   }
@@ -543,6 +714,7 @@ export async function transcribeAndExtractVoice(db, audioBuffer, filename, outpu
   const extracted = await extractTransactionFromText(db, transcript, {
     source: 'voice',
     outputLanguage: langMode,
+    preloadedCustomers: customers,
   })
   const finalTranscript = extracted.formatted_transcript || transcript
   extracted.transcript = finalTranscript

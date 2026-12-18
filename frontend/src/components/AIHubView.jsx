@@ -163,6 +163,10 @@ export default function AIHubView({ customers, health, onRefresh }) {
 
   const processVoiceBlob = async (blob, filename = 'voice-entry.webm') => {
     if (inFlightVoiceRef.current) return
+    if (!blob || blob.size < 100) {
+      setAiError('Recording was empty or too short. Please hold and speak clearly before stopping.')
+      return
+    }
     inFlightVoiceRef.current = true
     setAiError('')
     setAiSuccess('')
