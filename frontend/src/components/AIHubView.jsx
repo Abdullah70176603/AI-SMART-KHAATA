@@ -208,6 +208,8 @@ export default function AIHubView({ customers, health, onRefresh }) {
       setRecognizedText(cleanBrowserText)
     }
     if ((!blob || blob.size < 100) && !cleanBrowserText) {
+      setProcessingStage('')
+      setVoiceBusy(false)
       setAiError('Recording was empty or too short. Please press Record Voice, speak clearly, and then press Stop.')
       return
     }
@@ -220,7 +222,7 @@ export default function AIHubView({ customers, health, onRefresh }) {
     setProcessingStage(
       skipOpenAi
         ? 'OpenAI STT quota exhausted — parsing Browser Speech transcript...'
-        : 'Transcribing speech (OpenAI primary + Browser fallback)...',
+        : 'Uploading & transcribing speech...',
     )
     try {
       const outcome = await processVoiceWithFallback({
@@ -258,15 +260,19 @@ export default function AIHubView({ customers, health, onRefresh }) {
       if (outcome.draft) {
         populateDraft(outcome.draft, 'voice')
       }
-      setProcessingStage('')
     } catch (err) {
-      setProcessingStage('')
       const preserved = err?.capturedTranscript || cleanBrowserText
       if (preserved) {
         setRecognizedText(preserved)
       }
-      setAiError(formatApiError(err))
+      const isTimeout = err?.code === 'ECONNABORTED' || String(err?.message || '').toLowerCase().includes('timeout')
+      setAiError(
+        isTimeout
+          ? 'Speech request timed out. Please try again with a shorter recording or type your command.'
+          : formatApiError(err),
+      )
     } finally {
+      setProcessingStage('')
       inFlightVoiceRef.current = false
       setVoiceBusy(false)
     }
@@ -855,18 +861,18 @@ export default function AIHubView({ customers, health, onRefresh }) {
             </div>
           </form>
 
-          {/* Voice + Receipt Buttons */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-[var(--border-color)]">
-            <div className="saas-panel p-4 space-y-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-bold text-[var(--text-main)] block">
+          {/* Voice + Receipt Cards */}
+          <div className="grid grid-cols-1 gap-3 pt-2 border-t border-[var(--border-color)]">
+            <div className="saas-panel p-4 space-y-3 min-w-0">
+              <div className="flex items-center justify-between gap-3 flex-nowrap">
+                <span className="text-xs sm:text-sm font-bold text-[var(--text-main)] whitespace-nowrap">
                   Fast Voice Entry
                 </span>
-                <span className="text-[10px] font-semibold text-[var(--accent-primary)]">
-                  OpenAI + Browser STT
+                <span className="text-[11px] font-semibold text-[var(--accent-primary)] whitespace-nowrap shrink-0">
+                  Low-latency STT
                 </span>
               </div>
-              <div className="grid grid-cols-3 gap-1 rounded-full bg-[var(--bg-card)] p-1 border border-[var(--border-color)]">
+              <div className="flex items-center gap-1 rounded-full bg-[var(--bg-card)] p-1 border border-[var(--border-color)]">
                 {[
                   { id: 'roman_urdu', label: 'Roman Urdu' },
                   { id: 'english', label: 'English' },
@@ -877,7 +883,7 @@ export default function AIHubView({ customers, health, onRefresh }) {
                     type="button"
                     onClick={() => setVoiceLanguage(opt.id)}
                     aria-pressed={voiceLanguage === opt.id}
-                    className={`rounded-full py-1 text-[11px] font-semibold transition ${
+                    className={`flex-1 rounded-full px-3 py-1.5 text-[11px] font-semibold whitespace-nowrap transition ${
                       voiceLanguage === opt.id
                         ? 'btn-primary'
                         : 'text-[var(--text-secondary)] hover:text-[var(--text-main)]'
@@ -887,38 +893,48 @@ export default function AIHubView({ customers, health, onRefresh }) {
                   </button>
                 ))}
               </div>
-              <div className="flex flex-wrap items-center gap-2">
+              <div className="flex flex-nowrap items-center gap-2">
                 {!recording ? (
                   <button
                     type="button"
                     disabled={voiceBusy}
                     onClick={startRecording}
-                    className="btn-primary inline-flex items-center gap-1.5 rounded-full px-3.5 py-2 text-xs disabled:opacity-50"
+                    className="btn-primary inline-flex items-center justify-center gap-1.5 rounded-full px-4 py-2 text-xs font-semibold whitespace-nowrap shrink-0 disabled:opacity-50"
                   >
-                    <Mic className="w-3.5 h-3.5" /> Record Voice
+                    <Mic className="w-3.5 h-3.5 shrink-0" /> Record Voice
                   </button>
                 ) : (
                   <button
                     type="button"
                     onClick={stopRecording}
-                    className="inline-flex items-center gap-1.5 rounded-full px-3.5 py-2 text-xs font-bold border"
+                    className="inline-flex items-center justify-center gap-1.5 rounded-full px-4 py-2 text-xs font-bold border whitespace-nowrap shrink-0"
                     style={{
                       backgroundColor: 'var(--warn-bg)',
                       borderColor: 'var(--warn-border)',
                       color: 'var(--warn-text)',
                     }}
                   >
-                    <span className="h-2 w-2 rounded-full bg-current animate-ping" />
-                    <Square className="w-3 h-3 fill-current" />
+                    <span className="h-2 w-2 rounded-full bg-current animate-ping shrink-0" />
+                    <Square className="w-3 h-3 fill-current shrink-0" />
                     <span>
                       Stop ({String(Math.floor(recordingSeconds / 60)).padStart(2, '0')}:
                       {String(recordingSeconds % 60).padStart(2, '0')})
                     </span>
                   </button>
                 )}
-                <label className="btn-secondary inline-flex items-center gap-1 rounded-full px-3 py-2 text-xs cursor-pointer">
-                  <Upload className="w-3.5 h-3.5" /> Audio
-                  <input type="file" accept="audio/*" onChange={handleAudioUpload} className="hidden" />
+                <label
+                  className={`btn-secondary inline-flex items-center justify-center gap-1.5 rounded-full px-3.5 py-2 text-xs font-semibold whitespace-nowrap shrink-0 ${
+                    voiceBusy ? 'opacity-50 pointer-events-none' : 'cursor-pointer'
+                  }`}
+                >
+                  <Upload className="w-3.5 h-3.5 shrink-0" /> Audio
+                  <input
+                    type="file"
+                    accept="audio/*"
+                    disabled={voiceBusy}
+                    onChange={handleAudioUpload}
+                    className="hidden"
+                  />
                 </label>
               </div>
               {recording && (
