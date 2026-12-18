@@ -1,8 +1,10 @@
 import { parseJsonBody } from '../http/body.js'
 import { HttpError } from '../http/router.js'
 import {
+  calculateTotalsFromRows,
   createCustomer,
   serializeCustomer,
+  serializeCustomerFromTotals,
   serializeTransaction,
   updateCustomer,
 } from '../services/ledgerService.js'
@@ -12,25 +14,37 @@ export function registerCustomerRoutes(router, db) {
     const search = (ctx.query.get('search') || '').trim()
     const onlyOutstanding = ctx.query.get('only_outstanding') === 'true'
 
-    let rows
-    if (search) {
-      const term = `%${search}%`
-      const res = await db.query(
-        `SELECT * FROM customers
-         WHERE full_name ILIKE $1 OR phone_number ILIKE $1 OR whatsapp_number ILIKE $1
-         ORDER BY id ASC`,
-        [term],
-      )
-      rows = res.rows
-    } else {
-      const res = await db.query(`SELECT * FROM customers ORDER BY id ASC`)
-      rows = res.rows
+    const custQuery = search
+      ? db.query(
+          `SELECT * FROM customers
+           WHERE full_name ILIKE $1 OR phone_number ILIKE $1 OR whatsapp_number ILIKE $1
+           ORDER BY id ASC`,
+          [`%${search}%`],
+        )
+      : db.query(`SELECT * FROM customers ORDER BY id ASC`)
+
+    const [custRes, txRes] = await Promise.all([
+      custQuery,
+      db.query(
+        `SELECT id, customer_id, tx_type, amount, reference_tx_id
+         FROM transactions
+         WHERE confirmation_status = 'confirmed'`,
+      ),
+    ])
+
+    const allTxs = txRes.rows
+    const txById = new Map(allTxs.map((t) => [Number(t.id), t]))
+    const txsByCust = new Map()
+    for (const t of allTxs) {
+      const cid = Number(t.customer_id)
+      if (!txsByCust.has(cid)) txsByCust.set(cid, [])
+      txsByCust.get(cid).push(t)
     }
 
-    const results = []
-    for (const c of rows) {
-      results.push(await serializeCustomer(db, c))
-    }
+    const results = custRes.rows.map((c) => {
+      const totals = calculateTotalsFromRows(txsByCust.get(Number(c.id)) || [], txById)
+      return serializeCustomerFromTotals(c, totals)
+    })
     return {
       status: 200,
       body: onlyOutstanding ? results.filter((c) => c.current_balance > 0) : results,

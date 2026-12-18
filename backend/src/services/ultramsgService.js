@@ -178,7 +178,7 @@ export async function sendViaUltramsg(
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: form.toString(),
-      signal: AbortSignal.timeout(15000),
+      signal: AbortSignal.timeout(8000),
     })
     const text = await resp.text()
     if (resp.status >= 400) {

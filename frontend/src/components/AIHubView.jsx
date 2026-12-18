@@ -539,25 +539,42 @@ export default function AIHubView({ customers, health, onRefresh }) {
   const confirmAndSaveDraft = async (e) => {
     e.preventDefault()
     if (savingDraft) return
+    if (!draftCustomerId) {
+      setAiError(
+        draft?.customer_name_detected
+          ? `Customer "${draft.customer_name_detected}" is not saved yet. Click "+ Add as New Customer" above first, or select an existing customer.`
+          : 'Please select or create a customer before confirming.',
+      )
+      return
+    }
     const amtNum = Number(draftAmount)
-    if (!draftCustomerId || !Number.isFinite(amtNum) || amtNum <= 0 || !['credit', 'payment'].includes(draftType)) {
-      setAiError('Please validate customer, transaction type (Credit or Payment), and a positive PKR amount before confirming.')
+    if (!['credit', 'payment'].includes(draftType)) {
+      setAiError('Please select Transaction Type (Credit or Payment Received) before confirming.')
+      return
+    }
+    if (!Number.isFinite(amtNum) || amtNum <= 0) {
+      setAiError('Please enter a valid positive PKR amount before confirming.')
       return
     }
     setAiError('')
     setSavingDraft(true)
     try {
       const pendingToken = draft?.pending_session_token
-      await api.post('/api/transactions', {
-        customer_id: Number(draftCustomerId),
-        tx_type: draftType,
-        amount: amtNum,
-        description: draftDesc || `AI ${draft.source} entry`,
-        entry_source: draft.source,
-        confirmation_status: 'confirmed',
-        idempotency_key: draft?.idempotency_key || undefined,
-        send_whatsapp: sendWhatsapp,
-      })
+      const txRes = await api.post(
+        '/api/transactions',
+        {
+          customer_id: Number(draftCustomerId),
+          tx_type: draftType,
+          amount: amtNum,
+          description: draftDesc || `AI ${draft.source} entry`,
+          entry_source: draft.source,
+          confirmation_status: 'confirmed',
+          idempotency_key: draft?.idempotency_key || undefined,
+          send_whatsapp: sendWhatsapp,
+        },
+        { timeout: 20000 },
+      )
+      const saved = txRes.data
       if (pendingToken) {
         try {
           await api.post(`/api/ai/voice-pending/${pendingToken}/mark-completed`)
@@ -569,7 +586,14 @@ export default function AIHubView({ customers, health, onRefresh }) {
       setPendingVoiceSession(null)
       setCommand('')
       setRecognizedText('')
-      setAiSuccess('Transaction confirmed & saved to ledger!')
+      const typeLabel = saved?.tx_type === 'payment' ? 'Payment' : 'Credit'
+      const balText =
+        saved?.updated_balance !== undefined && saved?.updated_balance !== null
+          ? ` Updated balance: ${formatPKR(saved.updated_balance)}.`
+          : ''
+      setAiSuccess(
+        `Saved ${typeLabel} of ${formatPKR(saved?.amount ?? amtNum)} for ${saved?.customer_name || 'customer'}!${balText}`,
+      )
       await onRefresh()
     } catch (err) {
       setAiError(formatApiError(err))

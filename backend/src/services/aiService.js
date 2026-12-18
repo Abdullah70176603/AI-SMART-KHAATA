@@ -177,7 +177,7 @@ export async function ruleParseCommand(db, text, preloadedCustomers = null) {
     /\b(udhaar|udhar|credit|add|borrow|khata|khate)\b/i.test(lower) ||
     ['ادھار', 'شامل'].some((w) => lower.includes(w))
   const hasPaymentWord =
-    /\b(payment|pay|paid|diye|diya|wapas|jama|receive|received|clear|di hain|kar di)\b/i.test(lower) ||
+    /\b(payment|pay|paid|diye|diya|wapas|jama|karwaye|kiye|receive|received|clear|di hain|kar di|bheje)\b/i.test(lower) ||
     ['پیمنٹ', 'دیے', 'دیا', 'جمع', 'واپس'].some((w) => lower.includes(w))
 
   // 1. Add Customer command (when no transaction amount is spoken)

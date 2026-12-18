@@ -1,11 +1,13 @@
 import { parseJsonBody } from '../http/body.js'
 import { HttpError } from '../http/router.js'
 import {
+  computeCustomerTotals,
   confirmPendingTransaction,
   recordTransaction,
   rejectPendingTransaction,
   reverseTransaction,
   serializeTransaction,
+  serializeTransactionFromMap,
 } from '../services/ledgerService.js'
 import { triggerTransactionWhatsapp } from '../services/ultramsgService.js'
 
@@ -34,19 +36,32 @@ export function registerTransactionRoutes(router, db) {
     params.push(limit)
 
     const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : ''
-    const { rows } = await db.query(
-      `SELECT t.*, c.full_name AS customer_name
-       FROM transactions t
-       LEFT JOIN customers c ON c.id = t.customer_id
-       ${whereSql}
-       ORDER BY t.tx_date DESC, t.id DESC
-       LIMIT $${idx}`,
-      params,
-    )
+    const [txRes, revRes] = await Promise.all([
+      db.query(
+        `SELECT t.*, c.full_name AS customer_name
+         FROM transactions t
+         LEFT JOIN customers c ON c.id = t.customer_id
+         ${whereSql}
+         ORDER BY t.tx_date DESC, t.id DESC
+         LIMIT $${idx}`,
+        params,
+      ),
+      db.query(
+        `SELECT id, reference_tx_id
+         FROM transactions
+         WHERE tx_type = 'reversal' AND confirmation_status = 'confirmed'`,
+      ),
+    ])
 
-    const out = []
-    for (const t of rows) out.push(await serializeTransaction(db, t))
-    return { status: 200, body: out }
+    const reversedByMap = new Map()
+    for (const r of revRes.rows) {
+      if (r.reference_tx_id) reversedByMap.set(Number(r.reference_tx_id), Number(r.id))
+    }
+
+    return {
+      status: 200,
+      body: txRes.rows.map((t) => serializeTransactionFromMap(t, reversedByMap)),
+    }
   })
 
   router.post('/api/transactions', async (req) => {
@@ -61,8 +76,12 @@ export function registerTransactionRoutes(router, db) {
       const waLog = await triggerTransactionWhatsapp(db, tx)
       waStatus = waLog ? waLog.status : null
     }
-    const out = await serializeTransaction(db, tx)
+    const [out, totals] = await Promise.all([
+      serializeTransaction(db, tx),
+      computeCustomerTotals(db, tx.customer_id),
+    ])
     out.whatsapp_status = waStatus
+    out.updated_balance = totals.current_balance
     return { status: 201, body: out }
   })
 

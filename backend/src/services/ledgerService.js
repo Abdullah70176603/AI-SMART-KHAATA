@@ -39,14 +39,8 @@ export async function logAudit(db, entityType, entityId, action, details = {}, a
   )
 }
 
-export async function computeCustomerTotals(db, customerId) {
-  const { rows: txs } = await db.query(
-    `SELECT id, tx_type, amount, reference_tx_id
-     FROM transactions
-     WHERE customer_id = $1 AND confirmation_status = 'confirmed'`,
-    [customerId],
-  )
-  const txById = new Map(txs.map((t) => [Number(t.id), t]))
+export function calculateTotalsFromRows(txs, txByIdFallback = null) {
+  const txById = txByIdFallback || new Map(txs.map((t) => [Number(t.id), t]))
 
   let totalCreditPaisa = 0
   let totalPaymentsPaisa = 0
@@ -61,14 +55,7 @@ export async function computeCustomerTotals(db, customerId) {
     } else if (tx.tx_type === 'adjustment') {
       totalAdjustmentsPaisa += amtPaisa
     } else if (tx.tx_type === 'reversal' && tx.reference_tx_id) {
-      let ref = txById.get(Number(tx.reference_tx_id))
-      if (!ref) {
-        const refRes = await db.query(
-          `SELECT id, tx_type, amount FROM transactions WHERE id = $1`,
-          [tx.reference_tx_id],
-        )
-        ref = refRes.rows[0]
-      }
+      const ref = txById.get(Number(tx.reference_tx_id))
       if (ref) {
         if (ref.tx_type === 'credit') totalCreditPaisa -= amtPaisa
         else if (ref.tx_type === 'payment') totalPaymentsPaisa -= amtPaisa
@@ -86,8 +73,27 @@ export async function computeCustomerTotals(db, customerId) {
   }
 }
 
-export async function serializeCustomer(db, customer) {
-  const totals = await computeCustomerTotals(db, customer.id)
+export async function computeCustomerTotals(db, customerId) {
+  const { rows: txs } = await db.query(
+    `SELECT id, tx_type, amount, reference_tx_id
+     FROM transactions
+     WHERE customer_id = $1 AND confirmation_status = 'confirmed'`,
+    [customerId],
+  )
+  const txById = new Map(txs.map((t) => [Number(t.id), t]))
+  for (const tx of txs) {
+    if (tx.tx_type === 'reversal' && tx.reference_tx_id && !txById.has(Number(tx.reference_tx_id))) {
+      const refRes = await db.query(
+        `SELECT id, tx_type, amount FROM transactions WHERE id = $1`,
+        [tx.reference_tx_id],
+      )
+      if (refRes.rows[0]) txById.set(Number(tx.reference_tx_id), refRes.rows[0])
+    }
+  }
+  return calculateTotalsFromRows(txs, txById)
+}
+
+export function serializeCustomerFromTotals(customer, totals) {
   const limitVal = Number(customer.credit_limit)
   const balVal = totals.current_balance
   const utilization = limitVal > 0 ? (balVal / limitVal) * 100 : 0
@@ -112,18 +118,13 @@ export async function serializeCustomer(db, customer) {
   }
 }
 
-export async function serializeTransaction(db, tx) {
-  const revRes = await db.query(
-    `SELECT id FROM transactions
-     WHERE reference_tx_id = $1 AND tx_type = 'reversal' AND confirmation_status = 'confirmed'
-     LIMIT 1`,
-    [tx.id],
-  )
-  let customerName = tx.customer_name
-  if (!customerName) {
-    const cRes = await db.query(`SELECT full_name FROM customers WHERE id = $1`, [tx.customer_id])
-    customerName = cRes.rows[0]?.full_name || `Customer #${tx.customer_id}`
-  }
+export async function serializeCustomer(db, customer) {
+  const totals = await computeCustomerTotals(db, customer.id)
+  return serializeCustomerFromTotals(customer, totals)
+}
+
+export function serializeTransactionFromMap(tx, reversedByMap = null, customerNameFallback = null) {
+  const customerName = tx.customer_name || customerNameFallback || `Customer #${tx.customer_id}`
   return {
     id: Number(tx.id),
     customer_id: Number(tx.customer_id),
@@ -138,9 +139,25 @@ export async function serializeTransaction(db, tx) {
     confirmation_status: tx.confirmation_status,
     reference_tx_id: tx.reference_tx_id ? Number(tx.reference_tx_id) : null,
     is_demo: Boolean(tx.is_demo),
-    reversed_by_tx_id: revRes.rows[0] ? Number(revRes.rows[0].id) : null,
+    reversed_by_tx_id: reversedByMap ? reversedByMap.get(Number(tx.id)) ?? null : null,
     whatsapp_status: tx.whatsapp_status ?? null,
   }
+}
+
+export async function serializeTransaction(db, tx) {
+  const revRes = await db.query(
+    `SELECT id FROM transactions
+     WHERE reference_tx_id = $1 AND tx_type = 'reversal' AND confirmation_status = 'confirmed'
+     LIMIT 1`,
+    [tx.id],
+  )
+  let customerName = tx.customer_name
+  if (!customerName) {
+    const cRes = await db.query(`SELECT full_name FROM customers WHERE id = $1`, [tx.customer_id])
+    customerName = cRes.rows[0]?.full_name || `Customer #${tx.customer_id}`
+  }
+  const revMap = revRes.rows[0] ? new Map([[Number(tx.id), Number(revRes.rows[0].id)]]) : null
+  return serializeTransactionFromMap(tx, revMap, customerName)
 }
 
 export async function createCustomer(db, rawBody) {
@@ -455,21 +472,34 @@ export async function getDashboardMetrics(db) {
   const { dateStr: today } = nowKarachiParts()
   const monthStart = today.slice(0, 8) + '01'
 
-  const custRes = await db.query(`SELECT * FROM customers ORDER BY id ASC`)
-  const customerOuts = []
-  for (const c of custRes.rows) {
-    customerOuts.push(await serializeCustomer(db, c))
-  }
+  const [custRes, txRes] = await Promise.all([
+    db.query(`SELECT * FROM customers ORDER BY id ASC`),
+    db.query(
+      `SELECT t.*, c.full_name AS customer_name
+       FROM transactions t
+       LEFT JOIN customers c ON c.id = t.customer_id
+       WHERE t.confirmation_status = 'confirmed'
+       ORDER BY t.tx_date DESC, t.id DESC`,
+    ),
+  ])
 
-  const txRes = await db.query(
-    `SELECT t.*, c.full_name AS customer_name
-     FROM transactions t
-     LEFT JOIN customers c ON c.id = t.customer_id
-     WHERE t.confirmation_status = 'confirmed'
-     ORDER BY t.tx_date DESC, t.id DESC`,
-  )
   const confirmedTxs = txRes.rows
   const txById = new Map(confirmedTxs.map((t) => [Number(t.id), t]))
+  const txsByCust = new Map()
+  const reversedByMap = new Map()
+  for (const t of confirmedTxs) {
+    const cid = Number(t.customer_id)
+    if (!txsByCust.has(cid)) txsByCust.set(cid, [])
+    txsByCust.get(cid).push(t)
+    if (t.tx_type === 'reversal' && t.reference_tx_id) {
+      reversedByMap.set(Number(t.reference_tx_id), Number(t.id))
+    }
+  }
+
+  const customerOuts = custRes.rows.map((c) => {
+    const totals = calculateTotalsFromRows(txsByCust.get(Number(c.id)) || [], txById)
+    return serializeCustomerFromTotals(c, totals)
+  })
 
   function effectiveCreditPayment(txList) {
     let cPaisa = 0
@@ -517,10 +547,9 @@ export async function getDashboardMetrics(db) {
     })
   }
 
-  const recentSerialized = []
-  for (const t of confirmedTxs.slice(0, 12)) {
-    recentSerialized.push(await serializeTransaction(db, t))
-  }
+  const recentSerialized = confirmedTxs
+    .slice(0, 12)
+    .map((t) => serializeTransactionFromMap(t, reversedByMap))
 
   return {
     total_customers: customerOuts.length,

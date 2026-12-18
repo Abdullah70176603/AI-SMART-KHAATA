@@ -104,12 +104,12 @@ export default function CustomerCombobox({
       })
       const created = res.data
       setCreatingNew(false)
-      setCreateSuccess(`Added "${created.full_name}" successfully!`)
-      if (onCustomerCreated) {
-        await onCustomerCreated(created)
-      }
       onSelectCustomerId(String(created.id))
       setQuery(created.full_name)
+      setCreateSuccess(`Added "${created.full_name}" successfully!`)
+      if (onCustomerCreated) {
+        void onCustomerCreated(created)
+      }
     } catch (err) {
       setCreateErr(formatApiError(err))
     } finally {

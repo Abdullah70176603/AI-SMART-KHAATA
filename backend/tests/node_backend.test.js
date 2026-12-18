@@ -213,6 +213,20 @@ function createInMemoryDb() {
           .map(cloneRow),
       }
     }
+    if (q === "SELECT id, customer_id, tx_type, amount, reference_tx_id FROM transactions WHERE confirmation_status = 'confirmed'") {
+      return {
+        rows: tables.transactions
+          .filter((t) => t.confirmation_status === 'confirmed')
+          .map(cloneRow),
+      }
+    }
+    if (q === "SELECT id, reference_tx_id FROM transactions WHERE tx_type = 'reversal' AND confirmation_status = 'confirmed'") {
+      return {
+        rows: tables.transactions
+          .filter((t) => t.tx_type === 'reversal' && t.confirmation_status === 'confirmed')
+          .map(cloneRow),
+      }
+    }
     if (q.startsWith('SELECT tx_type, tx_date FROM transactions WHERE customer_id = $1')) {
       return {
         rows: tables.transactions
@@ -1479,6 +1493,19 @@ test('Complete voice-to-database pipeline: OpenAI 429 fallback to Browser Speech
       await origFetch(`${srv.baseUrl}/api/customers/${creditFlow.draft.matched_customer.id}`)
     ).json()
     assert.equal(shahmeerAfterCredit.current_balance, 2580) // 2080 + 500
+    assert.equal(txSaved.updated_balance, 2580)
+
+    // Exact command #2: Ali ke khate mein 2000 rupay add kar do (credit on existing customer)
+    const aliAdd = await parseText('Ali ke khate mein 2000 rupay add kar do.', 'roman_urdu')
+    assert.equal(aliAdd.tx_type, 'credit')
+    assert.equal(aliAdd.amount, 2000)
+
+    // Exact command #3: Ahmed ne 1000 rupay jama karwaye (unknown customer -> matched_customer null, payment)
+    const ahmedPay = await parseText('Ahmed ne 1000 rupay jama karwaye.', 'roman_urdu')
+    assert.equal(ahmedPay.tx_type, 'payment')
+    assert.equal(ahmedPay.amount, 1000)
+    assert.equal(ahmedPay.customer_name_detected, 'Ahmed')
+    assert.equal(ahmedPay.matched_customer, null)
 
     // 2. English Payment via OpenAI 429 -> Browser Speech Fallback -> DB transaction
     const payFlow = await processVoiceWithFallback({
