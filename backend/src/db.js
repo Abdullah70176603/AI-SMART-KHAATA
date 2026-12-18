@@ -38,6 +38,13 @@ export function getPool(overrideUrl = null) {
     idleTimeoutMillis: 30000,
     connectionTimeoutMillis: 15000,
   })
+  pool.on('error', (err) => {
+    const safeMsg = String(err?.message || err || 'Unknown pool error').replace(
+      /postgres(?:ql)?(?:\+psycopg\d?)?:\/\/\S+/gi,
+      'postgresql://[REDACTED]',
+    )
+    console.error('[PostgreSQL Pool Warning]', safeMsg)
+  })
   if (!overrideUrl) _pool = pool
   return pool
 }

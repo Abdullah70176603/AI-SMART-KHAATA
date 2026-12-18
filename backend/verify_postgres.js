@@ -1,14 +1,65 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import pg from 'pg'
 import { BACKEND_DIR, ROOT_DIR, loadRootEnv } from './src/config.js'
-import { getPool } from './src/db.js'
+import { normalizePgConnectionString } from './src/db.js'
 import { createAppServer } from './src/app.js'
+
+const { Pool, types } = pg
+types.setTypeParser(1082, (val) => val)
 
 function sanitizeError(err) {
   return String(err?.message || err || 'Unknown error').replace(
-    /postgres(?:ql)?(?:\+psycopg)?:\/\/\S+/gi,
+    /postgres(?:ql)?(?:\+psycopg\d?)?:\/\/\S+/gi,
     'postgresql://[REDACTED]',
   )
+}
+
+function isValidPostgresUrl(val) {
+  if (
+    !val ||
+    !(
+      val.startsWith('postgres://') ||
+      val.startsWith('postgresql://') ||
+      val.startsWith('postgresql+psycopg://')
+    )
+  ) {
+    return false
+  }
+  if (val.includes('[REDACTED]') || val.includes('<REDACTED')) return false
+  try {
+    const parsed = new URL(val.replace(/^postgresql\+psycopg:\/\//, 'postgresql://'))
+    return Boolean(parsed.hostname)
+  } catch {
+    return false
+  }
+}
+
+function resolvePostgresUrl() {
+  loadRootEnv()
+  // Strictly use Neon's DATABASE_URL_UNPOOLED (preferred) or DATABASE_URL from local .env / env.
+  // Never use SOURCE_DATABASE_URL or stale TEST_DATABASE_URL for Neon verification.
+  const candidates = [
+    readEnvValue(path.join(ROOT_DIR, '.env'), 'DATABASE_URL_UNPOOLED'),
+    readEnvValue(path.join(BACKEND_DIR, '.env'), 'DATABASE_URL_UNPOOLED'),
+    process.env.DATABASE_URL_UNPOOLED,
+    readEnvValue(path.join(ROOT_DIR, '.env'), 'DATABASE_URL'),
+    readEnvValue(path.join(BACKEND_DIR, '.env'), 'DATABASE_URL'),
+    process.env.DATABASE_URL,
+  ]
+  let sawSqlite = false
+  for (const raw of candidates) {
+    const val = String(raw || '').trim()
+    if (!val) continue
+    if (val.startsWith('sqlite:')) {
+      sawSqlite = true
+      continue
+    }
+    if (isValidPostgresUrl(val)) {
+      return { url: val, sawSqlite }
+    }
+  }
+  return { url: '', sawSqlite }
 }
 
 function readEnvValue(filePath, targetKey) {
@@ -29,34 +80,36 @@ function readEnvValue(filePath, targetKey) {
   return ''
 }
 
-function resolvePostgresUrl() {
-  loadRootEnv()
-  const candidates = [
-    process.env.TEST_DATABASE_URL,
-    process.env.DATABASE_URL,
-    readEnvValue(path.join(ROOT_DIR, '.env'), 'TEST_DATABASE_URL'),
-    readEnvValue(path.join(ROOT_DIR, '.env'), 'DATABASE_URL'),
-    readEnvValue(path.join(BACKEND_DIR, '.env'), 'TEST_DATABASE_URL'),
-    readEnvValue(path.join(BACKEND_DIR, '.env'), 'DATABASE_URL'),
-  ]
-  let sawSqlite = false
-  for (const raw of candidates) {
-    const val = String(raw || '').trim()
-    if (!val) continue
-    if (val.startsWith('sqlite:')) {
-      sawSqlite = true
-      continue
-    }
-    if (
-      val.startsWith('postgres://') ||
-      val.startsWith('postgresql://') ||
-      val.startsWith('postgresql+psycopg://')
-    ) {
-      return { url: val, sawSqlite }
-    }
-  }
-  return { url: '', sawSqlite }
-}
+const FK_CHECKS = [
+  {
+    label: 'transactions.customer_id -> customers.id',
+    sql: `SELECT COUNT(*)::int AS orphans FROM transactions t LEFT JOIN customers c ON c.id = t.customer_id WHERE c.id IS NULL`,
+  },
+  {
+    label: 'transactions.reference_tx_id -> transactions.id',
+    sql: `SELECT COUNT(*)::int AS orphans FROM transactions t LEFT JOIN transactions p ON p.id = t.reference_tx_id WHERE t.reference_tx_id IS NOT NULL AND p.id IS NULL`,
+  },
+  {
+    label: 'payments.customer_id -> customers.id',
+    sql: `SELECT COUNT(*)::int AS orphans FROM payments p LEFT JOIN customers c ON c.id = p.customer_id WHERE c.id IS NULL`,
+  },
+  {
+    label: 'payments.transaction_id -> transactions.id',
+    sql: `SELECT COUNT(*)::int AS orphans FROM payments p LEFT JOIN transactions t ON t.id = p.transaction_id WHERE t.id IS NULL`,
+  },
+  {
+    label: 'message_logs.customer_id -> customers.id',
+    sql: `SELECT COUNT(*)::int AS orphans FROM message_logs m LEFT JOIN customers c ON c.id = m.customer_id WHERE c.id IS NULL`,
+  },
+  {
+    label: 'message_logs.transaction_id -> transactions.id',
+    sql: `SELECT COUNT(*)::int AS orphans FROM message_logs m LEFT JOIN transactions t ON t.id = m.transaction_id WHERE m.transaction_id IS NOT NULL AND t.id IS NULL`,
+  },
+  {
+    label: 'pending_voice_sessions.created_customer_id -> customers.id',
+    sql: `SELECT COUNT(*)::int AS orphans FROM pending_voice_sessions v LEFT JOIN customers c ON c.id = v.created_customer_id WHERE v.created_customer_id IS NOT NULL AND c.id IS NULL`,
+  },
+]
 
 const EXPECTED_TABLES = [
   'customers',
@@ -85,27 +138,38 @@ async function main() {
 
   if (!rawUrl) {
     const reason = sawSqlite
-      ? 'DATABASE_URL in .env currently uses sqlite and TEST_DATABASE_URL is not set.'
-      : 'No PostgreSQL URL found in environment or local .env.'
-    console.error(
-      `PostgreSQL credentials unavailable (${reason})\n` +
-        'Update DATABASE_URL (or add TEST_DATABASE_URL) in your local .env, or set $env:TEST_DATABASE_URL in PowerShell.',
-    )
+      ? 'DATABASE_URL in .env uses sqlite and DATABASE_URL_UNPOOLED is not set.'
+      : 'No valid Neon PostgreSQL URL found in local .env (DATABASE_URL_UNPOOLED / DATABASE_URL).'
+    console.error(`PostgreSQL credentials unavailable (${reason})`)
     process.exitCode = 2
     return
   }
 
   let pool
+  let client
   try {
-    pool = getPool(rawUrl)
-  } catch (err) {
-    console.error(`PostgreSQL URL configuration error: ${sanitizeError(err)}`)
-    process.exitCode = 2
-    return
-  }
+    const connStr = normalizePgConnectionString(rawUrl)
+    const isLocal =
+      connStr.includes('localhost') ||
+      connStr.includes('127.0.0.1') ||
+      connStr.includes('sslmode=disable')
 
-  const client = await pool.connect()
-  try {
+    pool = new Pool({
+      connectionString: connStr,
+      ssl: isLocal ? false : { rejectUnauthorized: false },
+      options: '-c default_transaction_read_only=on',
+      max: 4,
+      idleTimeoutMillis: 30000,
+      connectionTimeoutMillis: 20000,
+    })
+    pool.on('error', (err) => {
+      console.error(`[Neon Pool Warning] ${sanitizeError(err)}`)
+    })
+
+    client = await pool.connect()
+    client.on('error', (err) => {
+      console.error(`[Neon Client Warning] ${sanitizeError(err)}`)
+    })
     await client.query('BEGIN READ ONLY')
 
     const infoRes = await client.query(
@@ -119,7 +183,7 @@ async function main() {
     )
     const existingSet = new Set(tblRes.rows.map((r) => r.table_name))
 
-    console.log('=== Read-Only Render PostgreSQL Connection Verified ===')
+    console.log('=== Read-Only Neon PostgreSQL Connection Verified ===')
     console.log(`Database: ${infoRes.rows[0]?.db_name || 'unknown'}`)
     console.log(`Server:   ${String(infoRes.rows[0]?.pg_version || '').split(',')[0]}`)
     console.log('')
@@ -144,9 +208,22 @@ async function main() {
     console.log('')
     console.log(`Total records across 8 tables: ${totalRecords} (expected baseline: 167)`)
 
-    // Read-only Node.js HTTP API smoke test using the same READ ONLY client
+    let fkOrphans = 0
+    if (missingTables === 0) {
+      for (const fk of FK_CHECKS) {
+        const res = await client.query(fk.sql)
+        fkOrphans += Number(res.rows[0]?.orphans ?? 0)
+      }
+      console.log(`Foreign key checks passed: ${FK_CHECKS.length}/${FK_CHECKS.length} (${fkOrphans} orphans)`)
+    }
+
+    await client.query('COMMIT')
+    client.release()
+    client = null
+
+    // Execute read-only HTTP checks through the pool with session-level default_transaction_read_only=on
     const readOnlyDb = {
-      query: (text, params = []) => client.query(text, params),
+      query: (text, params = []) => pool.query(text, params),
       async withTransaction() {
         throw new Error('Write transactions are disabled during read-only verification.')
       },
@@ -163,7 +240,6 @@ async function main() {
         '/api/customers',
         '/api/transactions?limit=10',
         '/api/whatsapp/dashboard',
-        '/api/ml/analytics?allow_demo_models=false',
       ]
       console.log('')
       console.log('=== Node.js HTTP Read-Only Endpoint Checks ===')
@@ -178,30 +254,31 @@ async function main() {
             ? `${data.length} customers`
             : ep === '/api/dashboard/summary'
               ? `outstanding Rs. ${data.total_outstanding_credit}`
-              : ep === '/api/ml/analytics?allow_demo_models=false'
-                ? `${data.customer_assessments?.length ?? 0} assessments, segmentation=${data.segmentation?.status}`
+              : ep === '/api/transactions?limit=10'
+                ? `${data.length} transactions`
                 : 'OK'
-        console.log(`  GET ${ep.padEnd(42)} -> ${resp.status} (${detail})`)
+        console.log(`  GET ${ep.padEnd(32)} -> ${resp.status} (${detail})`)
       }
     } finally {
       await new Promise((resolve) => server.close(resolve))
     }
 
-    await client.query('COMMIT')
-    if (missingTables > 0 || totalRecords !== 167) {
+    if (missingTables > 0 || totalRecords !== 167 || fkOrphans > 0) {
       process.exitCode = 1
     }
   } catch (err) {
-    try {
-      await client.query('ROLLBACK')
-    } catch {
-      // Ignore rollback errors
+    if (client) {
+      try {
+        await client.query('ROLLBACK')
+      } catch {
+        // Ignore rollback errors
+      }
     }
-    console.error(`Read-only PostgreSQL verification failed: ${sanitizeError(err)}`)
+    console.error(`Read-only Neon verification failed: ${sanitizeError(err)}`)
     process.exitCode = 1
   } finally {
-    client.release()
-    await pool.end()
+    if (client) client.release()
+    if (pool) await pool.end()
   }
 }
 

@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createAppServer } from '../src/app.js'
 import { normalizePgConnectionString } from '../src/db.js'
+import { sanitizeError, topologicalSortTransactions } from '../migrate_pg_to_neon.js'
 import { seedInitialData } from '../src/services/ledgerService.js'
 import { setOpenAIClientFactory } from '../src/services/aiService.js'
 import {
@@ -1206,4 +1207,21 @@ test('remaining frontend endpoints: customer ledger, AI status, voice cancel/com
     process.env.OPENAI_API_KEY = prevOpenAI ?? ''
     await srv.close()
   }
+})
+
+test('PG-to-Neon migration helpers sort self-referencing reversals and redact secrets', () => {
+  const sorted = topologicalSortTransactions([
+    { id: 10, reference_tx_id: 20 },
+    { id: 20, reference_tx_id: null },
+    { id: 5, reference_tx_id: null },
+  ])
+  assert.deepEqual(
+    sorted.map((r) => r.id),
+    [5, 20, 10],
+  )
+  const redacted = sanitizeError(
+    new Error('connect failed for postgresql://admin:supersecret@ep-demo.neon.tech/neondb'),
+  )
+  assert.equal(redacted.includes('supersecret'), false)
+  assert.ok(redacted.includes('[REDACTED_POSTGRES_URL]'))
 })
