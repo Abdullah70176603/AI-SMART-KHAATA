@@ -1,6 +1,7 @@
 import React, { useEffect, useState, useCallback } from 'react'
+import { AlertCircle } from 'lucide-react'
 import api from './api/client'
-import Navbar from './components/Navbar'
+import Navbar, { TopHeader } from './components/Navbar'
 import DashboardView from './components/DashboardView'
 import CustomersView from './components/CustomersView'
 import TransactionsView from './components/TransactionsView'
@@ -20,6 +21,7 @@ export default function App() {
   const [modalType, setModalType] = useState('credit')
   const [modalCustomerId, setModalCustomerId] = useState('')
   const [backendError, setBackendError] = useState('')
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
 
   const fetchAll = useCallback(async () => {
     try {
@@ -38,8 +40,8 @@ export default function App() {
         if (!prev) return null
         return cRes.data.find((c) => c.id === prev.id) || null
       })
-    } catch (err) {
-      setBackendError('Unable to reach backend API on port 8000. Start FastAPI server to continue.')
+    } catch {
+      setBackendError('Unable to reach backend API. Ensure FastAPI server is running.')
     }
   }, [])
 
@@ -54,60 +56,105 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-screen pb-14">
+    <div className="min-h-screen flex bg-[var(--bg-main)] text-[var(--text-main)]">
       <Navbar
         activeTab={activeTab}
         onTabChange={setActiveTab}
-        onQuickTransaction={() => openNewEntry('credit')}
         health={health}
+        mobileOpen={mobileMenuOpen}
+        onCloseMobile={() => setMobileMenuOpen(false)}
       />
 
-      <main className="mx-auto max-w-7xl px-4 pt-6 space-y-6">
-        {backendError && (
-          <div className="rounded-xl bg-[#dc2626]/20 border border-[#dc2626] px-4 py-3 text-xs text-red-100">
-            {backendError}
+      <div className="flex-1 min-w-0 flex flex-col">
+        <TopHeader
+          activeTab={activeTab}
+          onQuickTransaction={() => openNewEntry('credit')}
+          onOpenMobileMenu={() => setMobileMenuOpen(true)}
+        />
+
+        {/* Mobile Tab Strip for quick 1-tap switching */}
+        <div className="lg:hidden border-b border-[var(--border-color)] bg-[var(--bg-card)] px-4 py-2 flex flex-wrap gap-1.5">
+          {[
+            { id: 'dashboard', label: 'Dashboard' },
+            { id: 'customers', label: 'Customers' },
+            { id: 'transactions', label: 'Ledger' },
+            { id: 'ai', label: 'AI Studio' },
+            { id: 'whatsapp', label: 'WhatsApp' },
+            { id: 'ml', label: 'ML Insights' },
+          ].map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => setActiveTab(tab.id)}
+              className={`px-3 py-1 rounded-full text-xs font-semibold transition-colors ${
+                activeTab === tab.id
+                  ? 'btn-primary'
+                  : 'bg-[var(--bg-main)] text-[var(--text-secondary)] border border-[var(--border-color)]'
+              }`}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
+
+        <main className="mx-auto w-full max-w-7xl px-4 sm:px-6 py-6 space-y-6">
+          {backendError && (
+            <div
+              role="alert"
+              className="animate-tab-enter rounded-xl px-4 py-3 text-xs flex items-center gap-2 border"
+              style={{
+                backgroundColor: 'var(--danger-bg)',
+                borderColor: 'var(--danger-border)',
+                color: 'var(--danger-text)',
+              }}
+            >
+              <AlertCircle className="w-4 h-4 shrink-0" />
+              <span>{backendError}</span>
+            </div>
+          )}
+
+          <div key={activeTab} className="animate-tab-enter">
+            {activeTab === 'dashboard' && (
+              <DashboardView
+                summary={summary}
+                onNavigate={setActiveTab}
+                onSelectCustomer={(c) => {
+                  setSelectedCustomer(c)
+                  setActiveTab('customers')
+                }}
+                onOpenNewEntry={(t) => openNewEntry(t)}
+              />
+            )}
+
+            {activeTab === 'customers' && (
+              <CustomersView
+                customers={customers}
+                selectedCustomer={selectedCustomer}
+                onSelectCustomer={setSelectedCustomer}
+                onRefresh={fetchAll}
+                onOpenNewEntryForCustomer={(id, type) => openNewEntry(type, id)}
+              />
+            )}
+
+            {activeTab === 'transactions' && (
+              <TransactionsView
+                transactions={transactions}
+                customers={customers}
+                onRefresh={fetchAll}
+                onOpenNewEntry={(t) => openNewEntry(t)}
+              />
+            )}
+
+            {activeTab === 'ai' && (
+              <AIHubView customers={customers} health={health} onRefresh={fetchAll} />
+            )}
+
+            {activeTab === 'whatsapp' && <WhatsAppView onRefreshGlobal={fetchAll} />}
+
+            {activeTab === 'ml' && <MLAnalyticsView />}
           </div>
-        )}
-
-        {activeTab === 'dashboard' && (
-          <DashboardView
-            summary={summary}
-            onNavigate={setActiveTab}
-            onSelectCustomer={(c) => {
-              setSelectedCustomer(c)
-              setActiveTab('customers')
-            }}
-            onOpenNewEntry={(t) => openNewEntry(t)}
-          />
-        )}
-
-        {activeTab === 'customers' && (
-          <CustomersView
-            customers={customers}
-            selectedCustomer={selectedCustomer}
-            onSelectCustomer={setSelectedCustomer}
-            onRefresh={fetchAll}
-            onOpenNewEntryForCustomer={(id, type) => openNewEntry(type, id)}
-          />
-        )}
-
-        {activeTab === 'transactions' && (
-          <TransactionsView
-            transactions={transactions}
-            customers={customers}
-            onRefresh={fetchAll}
-            onOpenNewEntry={(t) => openNewEntry(t)}
-          />
-        )}
-
-        {activeTab === 'ai' && (
-          <AIHubView customers={customers} health={health} onRefresh={fetchAll} />
-        )}
-
-        {activeTab === 'whatsapp' && <WhatsAppView onRefreshGlobal={fetchAll} />}
-
-        {activeTab === 'ml' && <MLAnalyticsView />}
-      </main>
+        </main>
+      </div>
 
       <TransactionModal
         isOpen={modalOpen}
@@ -116,6 +163,7 @@ export default function App() {
         initialType={modalType}
         initialCustomerId={modalCustomerId}
         onSuccess={fetchAll}
+        onCustomerCreated={fetchAll}
       />
     </div>
   )

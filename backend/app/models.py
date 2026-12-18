@@ -148,3 +148,20 @@ class AuditLog(Base):
     actor: Mapped[str] = mapped_column(String(60), nullable=False, default="shopkeeper")
     details_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=now_karachi)
+
+
+class PendingVoiceSession(Base):
+    __tablename__ = "pending_voice_sessions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    session_token: Mapped[str] = mapped_column(String(64), nullable=False, unique=True, index=True)
+    transcript: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    output_language: Mapped[str] = mapped_column(String(24), nullable=False, default="roman_urdu")
+    customer_name: Mapped[str] = mapped_column(String(120), nullable=False)
+    tx_type: Mapped[str] = mapped_column(String(20), nullable=False, default="credit")
+    amount: Mapped[Decimal | None] = mapped_column(Numeric(12, 2), nullable=True)
+    description: Mapped[str] = mapped_column(String(500), nullable=False, default="")
+    # awaiting_phone | ready_for_confirmation | completed | cancelled
+    status: Mapped[str] = mapped_column(String(30), nullable=False, default="awaiting_phone", index=True)
+    created_customer_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("customers.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=now_karachi)

@@ -189,7 +189,7 @@ def test_voice_fast_path_and_language_selection(client, monkeypatch):
     try:
         r_roman = c.post(
             "/api/ai/parse-voice",
-            files={"file": ("v.webm", b"RIFF0000", "audio/webm")},
+            files={"file": ("v.webm", b"RIFF" + b"0" * 200, "audio/webm")},
             data={"output_language": "roman_urdu"},
         )
         assert r_roman.status_code == 200
@@ -201,7 +201,7 @@ def test_voice_fast_path_and_language_selection(client, monkeypatch):
 
         r_en = c.post(
             "/api/ai/parse-voice",
-            files={"file": ("v.webm", b"RIFF0000", "audio/webm")},
+            files={"file": ("v.webm", b"RIFF" + b"0" * 200, "audio/webm")},
             data={"output_language": "english"},
         )
         assert r_en.status_code == 200
@@ -210,12 +210,199 @@ def test_voice_fast_path_and_language_selection(client, monkeypatch):
 
         r_ur = c.post(
             "/api/ai/parse-voice",
-            files={"file": ("v.webm", b"RIFF0000", "audio/webm")},
+            files={"file": ("v.webm", b"RIFF" + b"0" * 200, "audio/webm")},
             data={"output_language": "urdu"},
         )
         assert r_ur.status_code == 200
         assert r_ur.json()["output_language"] == "urdu"
         assert r_ur.json()["matched_customer"]["full_name"] == "Aqib"
+
+        # Fast single-call transcribe-voice endpoint with all 3 voice prompt examples
+        r_tv = c.post(
+            "/api/ai/transcribe-voice",
+            files={"file": ("v.webm", b"RIFF" + b"0" * 200, "audio/webm")},
+            data={"output_language": "roman_urdu"},
+        )
+        assert r_tv.status_code == 200
+        tv_data = r_tv.json()
+        assert tv_data["needs_llm_extraction"] is False
+        assert tv_data["draft"]["matched_customer"]["full_name"] == "Aqib"
+        assert tv_data["draft"]["amount"] == 500.0
+    finally:
+        get_settings.cache_clear()
+
+
+def test_customer_names_english_urdu_and_shared_names(client):
+    c, _ = client
+    # Empty/whitespace name rejected
+    empty_res = c.post("/api/customers", json={"full_name": "   ", "phone_number": "03009998877"})
+    assert empty_res.status_code == 422
+
+    # English name with spaces & punctuation
+    eng = c.post("/api/customers", json={"full_name": "M. Ali-Khan Jr.", "phone_number": "03009998877"})
+    assert eng.status_code == 201
+    assert eng.json()["full_name"] == "M. Ali-Khan Jr."
+
+    # Urdu name
+    urdu = c.post("/api/customers", json={"full_name": "محمد ساجد", "phone_number": "03119998877"})
+    assert urdu.status_code == 201
+    assert urdu.json()["full_name"] == "محمد ساجد"
+
+    # Two different customers sharing the same name (different phones) allowed
+    same_name = c.post("/api/customers", json={"full_name": "Shahmeer", "phone_number": "03229998877"})
+    assert same_name.status_code == 201
+    assert same_name.json()["full_name"] == "Shahmeer"
+
+
+def test_voice_examples_local_extraction(client):
+    c, _ = client
+    from app.services.ai_service import _rule_parse_command
+    from sqlalchemy.orm import Session
+
+    # Verify the 3 prompt voice examples parse cleanly via fast local extraction
+    _, SessionLocal = client
+    db: Session = SessionLocal()
+    try:
+        ex1 = _rule_parse_command(db, "Shahmeer ke account mein 500 rupay ka udhaar add karo.")
+        assert ex1["intent"] == "transaction_draft"
+        assert ex1["tx_type"] == "credit"
+        assert ex1["amount"] == 500.0
+        assert ex1["matched_customer"]["full_name"] == "Shahmeer"
+
+        ex2 = _rule_parse_command(db, "Ali ne 1000 rupay payment kar di.")
+        assert ex2["intent"] == "transaction_draft"
+        assert ex2["tx_type"] == "payment"
+        assert ex2["amount"] == 1000.0
+        assert ex2["customer_name_detected"] == "Ali"
+
+        ex3 = _rule_parse_command(db, "Ahmed ka balance batao.")
+        assert ex3["intent"] == "balance_query"
+        assert ex3["customer_name_detected"] == "Ahmed"
+
+        # Similar name ("Amir" vs existing "Ammar") MUST NOT merge two different people
+        ex4 = _rule_parse_command(db, "Amir ke account mein 500 rupay udhaar add karo.")
+        assert ex4["matched_customer"] is None
+        assert ex4["customer_name_detected"] == "Amir"
+        assert ex4["amount"] == 500.0
+    finally:
+        db.close()
+
+
+def test_automatic_voice_new_customer_workflow(client, monkeypatch):
+    c, _ = client
+    from app.services import ai_service
+
+    class FakeTrans:
+        def __init__(self, text):
+            self.text = text
+
+    def fake_create(**kwargs):
+        return FakeTrans("Shuja ke account mein 1500 rupay udhaar add kar do.")
+
+    class FakeAudio:
+        class transcriptions:
+            create = staticmethod(fake_create)
+
+    class FakeClient:
+        audio = FakeAudio()
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-dummy")
+    get_settings.cache_clear()
+    monkeypatch.setattr(ai_service, "_get_openai_client", lambda _k: FakeClient())
+    try:
+        # Step 1: Voice mentions new customer Shuja
+        r1 = c.post(
+            "/api/ai/transcribe-voice",
+            files={"file": ("v.webm", b"RIFF" + b"0" * 200, "audio/webm")},
+            data={"output_language": "roman_urdu"},
+        )
+        assert r1.status_code == 200
+        d1 = r1.json()
+        assert d1["needs_llm_extraction"] is False
+        draft = d1["draft"]
+        assert draft["new_customer_required"] is True
+        assert draft["customer_name_detected"] == "Shuja"
+        assert draft["amount"] == 1500.0
+        assert draft["tx_type"] == "credit"
+        assert "New customer detected: Shuja" in draft["prompt_message"]
+        token = draft["pending_session_token"]
+
+        # Shuja does NOT exist yet before phone is provided
+        names_before = [x["full_name"] for x in c.get("/api/customers").json()]
+        assert "Shuja" not in names_before
+
+        # Step 2: Provide ONLY mobile number
+        r2 = c.post(
+            f"/api/ai/voice-pending/{token}/complete-customer",
+            json={"phone_number": "03001234567"},
+        )
+        assert r2.status_code == 200
+        resumed = r2.json()
+        assert resumed["customer"]["full_name"] == "Shuja"
+        assert resumed["customer"]["phone_number"] == "+923001234567"
+        assert resumed["tx_type"] == "credit"
+        assert resumed["amount"] == 1500.0
+        # Balance must STILL be 0 until owner confirms
+        assert resumed["customer"]["current_balance"] == 0.0
+
+        # Idempotent retry must NOT create duplicate customer
+        r2_retry = c.post(
+            f"/api/ai/voice-pending/{token}/complete-customer",
+            json={"phone_number": "03001234567"},
+        )
+        assert r2_retry.status_code == 200
+        assert r2_retry.json()["customer"]["id"] == resumed["customer"]["id"]
+
+        # Step 3: Owner confirms -> balance updates to Rs. 1,500
+        tx_res = c.post(
+            "/api/transactions",
+            json={
+                "customer_id": resumed["customer"]["id"],
+                "tx_type": resumed["tx_type"],
+                "amount": resumed["amount"],
+                "description": resumed["description"],
+                "entry_source": "voice",
+                "confirmation_status": "confirmed",
+                "send_whatsapp": False,
+            },
+        )
+        assert tx_res.status_code == 201
+        c.post(f"/api/ai/voice-pending/{token}/mark-completed")
+        shuja = c.get(f"/api/customers/{resumed['customer']['id']}").json()
+        assert shuja["current_balance"] == 1500.0
+
+        # Step 4: Existing customer ("Shuja" now exists) does NOT prompt for phone again
+        r_existing = c.post(
+            "/api/ai/transcribe-voice",
+            files={"file": ("v_exist.webm", b"RIFF" + b"0" * 200, "audio/webm")},
+            data={"output_language": "roman_urdu"},
+        )
+        assert r_existing.status_code == 200
+        assert r_existing.json()["draft"]["new_customer_required"] is False
+        assert r_existing.json()["draft"]["matched_customer"]["full_name"] == "Shuja"
+
+        # Step 5: Cancel flow on a new customer ("Zain") discards safely without creating customer
+        def fake_zain(**kwargs):
+            return FakeTrans("Zain ke account mein 900 rupay udhaar add kar do.")
+
+        monkeypatch.setattr(FakeAudio.transcriptions, "create", staticmethod(fake_zain))
+        r_new = c.post(
+            "/api/ai/transcribe-voice",
+            files={"file": ("v2.webm", b"RIFF" + b"0" * 200, "audio/webm")},
+            data={"output_language": "roman_urdu"},
+        )
+        tok2 = r_new.json()["draft"]["pending_session_token"]
+        assert tok2 is not None
+        cancel_res = c.post(f"/api/ai/voice-pending/{tok2}/cancel")
+        assert cancel_res.status_code == 200
+        assert cancel_res.json()["status"] == "cancelled"
+        names_after_cancel = [x["full_name"] for x in c.get("/api/customers").json()]
+        assert "Zain" not in names_after_cancel
+        after_cancel = c.post(
+            f"/api/ai/voice-pending/{tok2}/complete-customer",
+            json={"phone_number": "03009991122"},
+        )
+        assert after_cancel.status_code == 400
     finally:
         get_settings.cache_clear()
 

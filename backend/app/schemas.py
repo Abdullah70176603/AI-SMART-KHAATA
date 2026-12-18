@@ -10,7 +10,7 @@ ConfirmStatus = Literal["pending", "confirmed", "rejected"]
 
 
 class CustomerBase(BaseModel):
-    full_name: str = Field(..., min_length=2, max_length=120)
+    full_name: str = Field(..., min_length=1, max_length=120)
     phone_number: str = Field(..., min_length=7, max_length=32)
     whatsapp_number: Optional[str] = Field(default=None, max_length=32)
     address: Optional[str] = Field(default=None, max_length=255)
@@ -22,8 +22,8 @@ class CustomerBase(BaseModel):
     @classmethod
     def clean_name(cls, v: str) -> str:
         cleaned = " ".join(v.strip().split())
-        if len(cleaned) < 2:
-            raise ValueError("Full name must be at least 2 characters.")
+        if not cleaned:
+            raise ValueError("Customer name cannot be empty.")
         return cleaned
 
 
@@ -32,13 +32,23 @@ class CustomerCreate(CustomerBase):
 
 
 class CustomerUpdate(BaseModel):
-    full_name: Optional[str] = Field(default=None, min_length=2, max_length=120)
+    full_name: Optional[str] = Field(default=None, min_length=1, max_length=120)
     phone_number: Optional[str] = Field(default=None, min_length=7, max_length=32)
     whatsapp_number: Optional[str] = Field(default=None, max_length=32)
     address: Optional[str] = Field(default=None, max_length=255)
     credit_limit: Optional[Decimal] = Field(default=None, gt=0, le=Decimal("10000000.00"))
     whatsapp_consent: Optional[bool] = None
     reminder_enabled: Optional[bool] = None
+
+    @field_validator("full_name")
+    @classmethod
+    def clean_optional_name(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        cleaned = " ".join(v.strip().split())
+        if not cleaned:
+            raise ValueError("Customer name cannot be empty.")
+        return cleaned
 
 
 class CustomerOut(BaseModel):

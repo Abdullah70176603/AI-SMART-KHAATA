@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react'
 import { X, ShieldCheck } from 'lucide-react'
 import api, { formatApiError } from '../api/client'
 import { formatPKR } from '../utils/format'
+import CustomerCombobox from './CustomerCombobox'
 
 export default function TransactionModal({
   isOpen,
@@ -10,6 +11,7 @@ export default function TransactionModal({
   initialType = 'credit',
   initialCustomerId = '',
   onSuccess,
+  onCustomerCreated,
 }) {
   const [customerId, setCustomerId] = useState(initialCustomerId)
   const [txType, setTxType] = useState(initialType)
@@ -38,6 +40,10 @@ export default function TransactionModal({
 
   const handleSubmit = async (e) => {
     e.preventDefault()
+    if (!customerId) {
+      setError('Please select an existing customer or create a new customer above.')
+      return
+    }
     setError('')
     setSubmitting(true)
     try {
@@ -61,37 +67,47 @@ export default function TransactionModal({
   }
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
-      <div className="luxury-card w-full max-w-md p-6">
+    <div
+      role="dialog"
+      aria-modal="true"
+      className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4"
+    >
+      <div className="animate-modal-pop saas-card w-full max-w-md p-6 max-h-[92vh] overflow-y-auto">
         <div className="flex items-center justify-between mb-4">
-          <h2 className="font-display-heading text-lg text-white">RECORD TRANSACTION</h2>
-          <button onClick={onClose} className="text-stone-400 hover:text-white">
+          <h2 className="text-lg font-extrabold text-[var(--text-main)]">Record Transaction</h2>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close transaction modal"
+            className="p-1 rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-main)]"
+          >
             <X className="w-5 h-5" />
           </button>
         </div>
 
         {error && (
-          <div className="mb-3 rounded-lg bg-[#dc2626]/20 border border-[#dc2626] p-2.5 text-xs text-red-200">
+          <div
+            role="alert"
+            className="mb-3 rounded-lg border p-2.5 text-xs"
+            style={{
+              backgroundColor: 'var(--danger-bg)',
+              borderColor: 'var(--danger-border)',
+              color: 'var(--danger-text)',
+            }}
+          >
             {error}
           </div>
         )}
 
         <form onSubmit={handleSubmit} className="space-y-3 text-xs">
           <div>
-            <label className="block text-stone-300 mb-1">Customer *</label>
-            <select
-              required
-              value={customerId}
-              onChange={(e) => setCustomerId(e.target.value)}
-              className="w-full rounded-xl bg-[#0f0b0a] border border-white/10 px-3 py-2.5 text-white"
-            >
-              <option value="">Select Customer</option>
-              {customers.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.full_name} (Bal: {formatPKR(c.current_balance)})
-                </option>
-              ))}
-            </select>
+            <label className="block text-[var(--text-main)] font-semibold mb-1">Customer *</label>
+            <CustomerCombobox
+              customers={customers}
+              selectedCustomerId={customerId}
+              onSelectCustomerId={setCustomerId}
+              onCustomerCreated={onCustomerCreated}
+            />
           </div>
 
           <div className="grid grid-cols-3 gap-2">
@@ -100,10 +116,11 @@ export default function TransactionModal({
                 key={typeOpt}
                 type="button"
                 onClick={() => setTxType(typeOpt)}
+                aria-pressed={txType === typeOpt}
                 className={`py-2 rounded-xl font-bold uppercase border transition ${
                   txType === typeOpt
-                    ? 'bg-[#b91c1c] border-amber-400/50 text-white'
-                    : 'bg-[#0f0b0a] border-white/10 text-stone-300'
+                    ? 'btn-primary border-[var(--accent-primary)]'
+                    : 'bg-[var(--bg-main)] border-[var(--border-color)] text-[var(--text-secondary)] hover:text-[var(--text-main)]'
                 }`}
               >
                 {typeOpt}
@@ -112,7 +129,9 @@ export default function TransactionModal({
           </div>
 
           <div>
-            <label className="block text-stone-300 mb-1">Amount (PKR) *</label>
+            <label className="block text-[var(--text-main)] font-semibold mb-1">
+              Amount (PKR) *
+            </label>
             <input
               required
               type="number"
@@ -121,17 +140,19 @@ export default function TransactionModal({
               value={amount}
               onChange={(e) => setAmount(e.target.value)}
               placeholder="e.g., 1580"
-              className="w-full rounded-xl bg-[#0f0b0a] border border-white/10 px-3 py-2.5 text-white text-sm font-semibold"
+              className="saas-input w-full rounded-xl px-3 py-2.5 text-sm font-bold"
             />
           </div>
 
           {txType === 'payment' && (
             <div>
-              <label className="block text-stone-300 mb-1">Payment Method</label>
+              <label className="block text-[var(--text-main)] font-semibold mb-1">
+                Payment Method
+              </label>
               <select
                 value={paymentMethod}
                 onChange={(e) => setPaymentMethod(e.target.value)}
-                className="w-full rounded-xl bg-[#0f0b0a] border border-white/10 px-3 py-2 text-white"
+                className="saas-input w-full rounded-xl px-3 py-2"
               >
                 <option value="cash">Cash</option>
                 <option value="jazzcash">JazzCash</option>
@@ -142,31 +163,42 @@ export default function TransactionModal({
           )}
 
           <div>
-            <label className="block text-stone-300 mb-1">Description / Items</label>
+            <label className="block text-[var(--text-main)] font-semibold mb-1">
+              Description / Items
+            </label>
             <input
               value={description}
               onChange={(e) => setDescription(e.target.value)}
               placeholder="e.g., Atta, Sugar, Cooking Oil"
-              className="w-full rounded-xl bg-[#0f0b0a] border border-white/10 px-3 py-2 text-white"
+              className="saas-input w-full rounded-xl px-3 py-2"
             />
           </div>
 
           {selectedCust && (
-            <div className="rounded-xl bg-white/[0.03] border border-white/10 p-3 text-[11px] text-stone-300">
+            <div className="saas-panel p-3 text-[11px]">
               <div className="flex justify-between">
-                <span>Current Balance:</span>
-                <span className="font-bold text-white">{formatPKR(selectedCust.current_balance)}</span>
+                <span className="text-[var(--text-secondary)]">Current Balance:</span>
+                <span className="font-bold text-[var(--text-main)]">
+                  {formatPKR(selectedCust.current_balance)}
+                </span>
               </div>
               <div className="flex justify-between mt-1">
-                <span>WhatsApp Consent:</span>
-                <span className={selectedCust.whatsapp_consent ? 'text-emerald-400' : 'text-stone-500'}>
+                <span className="text-[var(--text-secondary)]">WhatsApp Consent:</span>
+                <span
+                  className="font-semibold"
+                  style={{
+                    color: selectedCust.whatsapp_consent
+                      ? 'var(--success-text)'
+                      : 'var(--text-secondary)',
+                  }}
+                >
                   {selectedCust.whatsapp_consent ? 'Opted In' : 'Not Opted In'}
                 </span>
               </div>
             </div>
           )}
 
-          <label className="flex items-center gap-2 text-stone-300 cursor-pointer pt-1">
+          <label className="flex items-center gap-2 text-[var(--text-main)] cursor-pointer pt-1">
             <input
               type="checkbox"
               checked={sendWhatsapp}
@@ -176,20 +208,16 @@ export default function TransactionModal({
           </label>
 
           <div className="flex justify-end gap-2 pt-3">
-            <button
-              type="button"
-              onClick={onClose}
-              className="px-4 py-2 rounded-full bg-white/10 text-stone-200 font-semibold"
-            >
+            <button type="button" onClick={onClose} className="btn-secondary px-4 py-2 rounded-full">
               Cancel
             </button>
             <button
               disabled={submitting}
               type="submit"
-              className="px-5 py-2 rounded-full bg-white text-[#0f0b0a] font-bold flex items-center gap-1.5 disabled:opacity-60"
+              className="btn-primary px-5 py-2 rounded-full flex items-center gap-1.5 disabled:opacity-60"
             >
-              <ShieldCheck className="w-4 h-4 text-[#b91c1c]" />
-              {submitting ? 'Saving...' : 'Confirm & Save'}
+              <ShieldCheck className="w-4 h-4" />
+              <span>{submitting ? 'Saving...' : 'Confirm & Save'}</span>
             </button>
           </div>
         </form>

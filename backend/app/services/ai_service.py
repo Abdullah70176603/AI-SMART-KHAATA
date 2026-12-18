@@ -2,6 +2,7 @@ import base64
 import json
 import re
 import time
+import uuid
 from decimal import Decimal
 from functools import lru_cache
 from typing import Optional
@@ -12,8 +13,14 @@ from sqlalchemy import desc
 from sqlalchemy.orm import Session
 
 from ..config import get_settings
-from ..models import AIActivityLog, Customer, Transaction, now_karachi
-from .ledger import compute_customer_totals, get_dashboard_metrics, serialize_customer
+from ..models import AIActivityLog, Customer, PendingVoiceSession, Transaction, now_karachi
+from .ledger import (
+    compute_customer_totals,
+    get_dashboard_metrics,
+    log_audit,
+    normalize_pakistani_phone,
+    serialize_customer,
+)
 
 
 @lru_cache(maxsize=4)
@@ -47,49 +54,106 @@ def _log_ai(
 
 
 def _match_customer(db: Session, name_hint: Optional[str]) -> Optional[dict]:
+    """Careful exact / whole-word customer matching; never merges distinct people with similar names."""
     if not name_hint:
         return None
-    hint = name_hint.strip().lower()
+    raw_hint = name_hint.strip()
+    hint = _URDU_NAME_ALIASES.get(raw_hint, raw_hint).lower()
     customers = db.query(Customer).all()
-    # Exact or prefix / token match
     for c in customers:
         full = c.full_name.lower()
-        if full == hint or hint in full or any(part == hint for part in full.split()):
+        tokens = full.split()
+        if full == hint or hint in tokens:
             totals = compute_customer_totals(db, c.id)
             return {
                 "id": c.id,
                 "full_name": c.full_name,
+                "phone_number": c.phone_number,
                 "current_balance": float(totals["current_balance"]),
                 "credit_limit": float(c.credit_limit),
             }
     return None
 
 
+_URDU_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+_URDU_NAME_ALIASES = {
+    "شاہ میر": "shahmeer",
+    "شاہمیر": "shahmeer",
+    "شہیر": "shahmeer",
+    "عاقب": "aqib",
+    "عمار": "ammar",
+    "حسن": "hassan",
+    "صالح": "saleh",
+    "علی": "ali",
+    "احمد": "ahmed",
+}
+
+
+def _normalize_digits(text: str) -> str:
+    return text.translate(_URDU_DIGITS)
+
+
 def _rule_parse_command(db: Session, text: str) -> dict:
-    """Deterministic Roman Urdu / English fallback parser when OpenAI is unconfigured."""
+    """Deterministic Urdu / Roman Urdu / English parser for instant extraction."""
     raw = text.strip()
-    lower = raw.lower()
-    amount_match = re.search(r"(?:rs\.?|pkr|rupay|rupees)?\s*([\d,]+(?:\.\d{1,2})?)", lower)
+    norm_text = _normalize_digits(raw)
+    lower = norm_text.lower()
+    for urdu_name, roman_name in _URDU_NAME_ALIASES.items():
+        if urdu_name in norm_text:
+            lower = f"{lower} {roman_name}"
+    amount_match = re.search(r"(?:rs\.?|pkr|rupay|rupees|روپے)?\s*([\d,]+(?:\.\d{1,2})?)", lower)
     amount = float(amount_match.group(1).replace(",", "")) if amount_match else None
 
     customers = db.query(Customer).all()
     matched = None
     for c in customers:
-        tokens = [t.lower() for t in c.full_name.split() if len(t) >= 3]
-        if c.full_name.lower() in lower or any(re.search(rf"\b{re.escape(t)}\b", lower) for t in tokens):
+        tokens = [t.lower() for t in c.full_name.split() if len(t) >= 2]
+        if re.search(rf"\b{re.escape(c.full_name.lower())}\b", lower) or any(
+            re.search(rf"\b{re.escape(t)}\b", lower) for t in tokens
+        ):
             totals = compute_customer_totals(db, c.id)
             matched = {
                 "id": c.id,
                 "full_name": c.full_name,
+                "phone_number": c.phone_number,
                 "current_balance": float(totals["current_balance"]),
                 "credit_limit": float(c.credit_limit),
             }
             break
 
-    is_balance_query = any(w in lower for w in ("balance", "batao", "kitna", "hisaab", "total")) and not any(
-        w in lower for w in ("add", "karo", "kar do", "diya", "diye", "payment", "udhaar", "udhar")
+    detected_name = matched["full_name"] if matched else None
+    if detected_name is None:
+        # Capture leading name before "ka/ke/ki/ne" or English "to/for <Name> account"
+        name_hint = re.match(
+            r"^\s*([A-Za-z\u0600-\u06FF]+(?:\s+[A-Za-z\u0600-\u06FF]+)?)\s+(?:ka|ke|ki|ne|کا|کے|کی|نے)\b",
+            raw,
+            re.IGNORECASE,
+        )
+        if name_hint:
+            detected_name = name_hint.group(1).strip()
+        else:
+            eng_hint = re.search(
+                r"\b(?:to|for)\s+([A-Za-z][A-Za-z\s'-]{1,40}?)(?:'s)?\s+(?:account|khata)\b",
+                raw,
+                re.IGNORECASE,
+            )
+            if eng_hint:
+                detected_name = eng_hint.group(1).strip()
+
+    has_credit_word = bool(
+        re.search(r"\b(udhaar|udhar|credit|add|borrow|khata)\b", lower)
+        or any(w in lower for w in ("ادھار", "شامل"))
     )
-    if any(w in lower for w in ("balance", "batao", "kitna")) and amount is None:
+    has_payment_word = bool(
+        re.search(r"\b(payment|pay|paid|diye|diya|wapas|jama|receive|received|clear|di hain|kar di)\b", lower)
+        or any(w in lower for w in ("پیمنٹ", "دیے", "دیا", "جمع", "واپس"))
+    )
+
+    is_balance_query = (
+        bool(re.search(r"\b(balance|batao|kitna|hisaab|total)\b", lower) or any(w in lower for w in ("بیلنس", "حساب", "کتنا", "بتاؤ")))
+        and not (has_credit_word or has_payment_word)
+    )
+    if (re.search(r"\b(balance|batao|kitna)\b", lower) or any(w in lower for w in ("بیلنس", "کتنا", "بتاؤ"))) and amount is None:
         is_balance_query = True
 
     if is_balance_query:
@@ -97,29 +161,175 @@ def _rule_parse_command(db: Session, text: str) -> dict:
             "intent": "balance_query",
             "tx_type": None,
             "amount": None,
-            "customer_name_detected": matched["full_name"] if matched else None,
+            "customer_name_detected": detected_name,
             "matched_customer": matched,
             "description": raw,
             "requires_confirmation": False,
-            "mode": "offline_rule_fallback",
+            "mode": "fast_local_rule",
         }
 
-    is_payment = any(
-        w in lower
-        for w in ("payment", "pay", "paid", "diye", "diya", "wapas", "jama", "receive", "clear", "di hain", "kar di")
-    )
-    tx_type = "payment" if is_payment else "credit"
+    # Explicit credit word beats generic payment word unless no credit word exists
+    tx_type = "payment" if (has_payment_word and not re.search(r"\b(udhaar|udhar|credit)\b", lower) and "ادھار" not in lower) else "credit"
 
     return {
         "intent": "transaction_draft",
         "tx_type": tx_type,
         "amount": amount,
-        "customer_name_detected": matched["full_name"] if matched else None,
+        "customer_name_detected": detected_name,
         "matched_customer": matched,
         "description": raw,
         "requires_confirmation": True,
-        "mode": "offline_rule_fallback",
+        "mode": "fast_local_rule",
     }
+
+
+def _attach_pending_customer_session(
+    db: Session,
+    result: dict,
+    transcript: str,
+    lang_mode: str = "roman_urdu",
+) -> dict:
+    """
+    When a voice transaction mentions a customer who does not exist in DB yet,
+    persist a PendingVoiceSession so the shopkeeper only needs to enter the mobile number
+    and the original voice transaction resumes automatically without re-recording.
+    """
+    detected_name = (result.get("customer_name_detected") or "").strip()
+    if (
+        result.get("intent") == "transaction_draft"
+        and result.get("matched_customer") is None
+        and detected_name
+    ):
+        amt_val = result.get("amount")
+        session = PendingVoiceSession(
+            session_token=uuid.uuid4().hex,
+            transcript=transcript or result.get("description") or "",
+            output_language=lang_mode or "roman_urdu",
+            customer_name=detected_name,
+            tx_type=result.get("tx_type") or "credit",
+            amount=Decimal(str(amt_val)).quantize(Decimal("0.01")) if amt_val is not None else None,
+            description=result.get("description") or transcript or "",
+            status="awaiting_phone",
+            created_at=now_karachi(),
+        )
+        db.add(session)
+        db.commit()
+        db.refresh(session)
+        result["new_customer_required"] = True
+        result["pending_session_token"] = session.session_token
+        result["prompt_message"] = (
+            f"New customer detected: {session.customer_name}. Please enter mobile number."
+        )
+    else:
+        result["new_customer_required"] = False
+        result["pending_session_token"] = None
+    return result
+
+
+def complete_pending_voice_customer(
+    db: Session,
+    session_token: str,
+    phone_number: str,
+) -> dict:
+    session = (
+        db.query(PendingVoiceSession)
+        .filter(PendingVoiceSession.session_token == session_token)
+        .first()
+    )
+    if not session:
+        raise HTTPException(status_code=404, detail="Pending voice session not found.")
+    if session.status == "cancelled":
+        raise HTTPException(status_code=400, detail="This pending voice transaction was cancelled.")
+
+    # Idempotency on retry: never create duplicate customers for the same pending session
+    if session.created_customer_id is not None:
+        existing_created = db.get(Customer, session.created_customer_id)
+        if existing_created:
+            cust_out = serialize_customer(db, existing_created)
+            return {
+                "customer": cust_out.model_dump(),
+                "pending_session_token": session.session_token,
+                "tx_type": session.tx_type,
+                "amount": float(session.amount) if session.amount is not None else None,
+                "description": session.description,
+                "transcript": session.transcript,
+                "output_language": session.output_language,
+                "status": session.status,
+            }
+
+    norm_phone = normalize_pakistani_phone(phone_number)
+    conflict = db.query(Customer).filter(Customer.phone_number == norm_phone).first()
+    if conflict:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Mobile number {norm_phone} already belongs to {conflict.full_name}. Please enter a new number or select {conflict.full_name}.",
+        )
+
+    customer = Customer(
+        full_name=session.customer_name,
+        phone_number=norm_phone,
+        whatsapp_number=norm_phone,
+        credit_limit=Decimal("20000.00"),
+        whatsapp_consent=True,
+        reminder_enabled=True,
+        is_demo=False,
+        created_at=now_karachi(),
+        updated_at=now_karachi(),
+    )
+    db.add(customer)
+    db.flush()
+    session.created_customer_id = customer.id
+    session.status = "ready_for_confirmation"
+    log_audit(
+        db,
+        entity_type="customer",
+        entity_id=customer.id,
+        action="customer_created_via_voice",
+        details={
+            "full_name": customer.full_name,
+            "phone_number": norm_phone,
+            "pending_session_token": session.session_token,
+        },
+    )
+    db.commit()
+    db.refresh(customer)
+    cust_out = serialize_customer(db, customer)
+    return {
+        "customer": cust_out.model_dump(),
+        "pending_session_token": session.session_token,
+        "tx_type": session.tx_type,
+        "amount": float(session.amount) if session.amount is not None else None,
+        "description": session.description,
+        "transcript": session.transcript,
+        "output_language": session.output_language,
+        "status": session.status,
+    }
+
+
+def cancel_pending_voice_session(db: Session, session_token: str) -> dict:
+    session = (
+        db.query(PendingVoiceSession)
+        .filter(PendingVoiceSession.session_token == session_token)
+        .first()
+    )
+    if not session:
+        raise HTTPException(status_code=404, detail="Pending voice session not found.")
+    if session.status not in ("completed", "cancelled"):
+        session.status = "cancelled"
+        db.commit()
+    return {"pending_session_token": session_token, "status": session.status}
+
+
+def mark_pending_voice_completed(db: Session, session_token: str) -> dict:
+    session = (
+        db.query(PendingVoiceSession)
+        .filter(PendingVoiceSession.session_token == session_token)
+        .first()
+    )
+    if session and session.status != "cancelled":
+        session.status = "completed"
+        db.commit()
+    return {"pending_session_token": session_token, "status": session.status if session else "unknown"}
 
 
 def extract_transaction_from_text(
@@ -137,6 +347,8 @@ def extract_transaction_from_text(
 
     if not settings.openai_configured:
         parsed = _rule_parse_command(db, text)
+        if source == "voice":
+            _attach_pending_customer_session(db, parsed, text, output_language or "roman_urdu")
         _log_ai(db, source, text, json.dumps(parsed), "rule-fallback", "success")
         return parsed
 
@@ -161,6 +373,7 @@ def extract_transaction_from_text(
         '"amount": number | null, '
         '"description": string, '
         '"formatted_transcript": string}. '
+        "Always extract the customer_name spoken/written in the command even if they are a brand-new customer not in Known customers yet. "
         "Words like udhaar/udhar/credit/add mean tx_type='credit'. "
         "Words like payment/diye/jama/paid/receive mean tx_type='payment'. "
         "Questions asking balance/kitna udhaar mean intent='balance_query'."
@@ -178,25 +391,123 @@ def extract_transaction_from_text(
         )
         raw_json = resp.choices[0].message.content or "{}"
         data = json.loads(raw_json)
-        matched = _match_customer(db, data.get("customer_name"))
+        detected_name = data.get("customer_name") or _rule_parse_command(db, text).get("customer_name_detected")
+        matched = _match_customer(db, detected_name)
         result = {
             "intent": data.get("intent", "transaction_draft"),
             "tx_type": data.get("tx_type"),
             "amount": float(data["amount"]) if data.get("amount") is not None else None,
-            "customer_name_detected": data.get("customer_name"),
+            "customer_name_detected": detected_name,
             "matched_customer": matched,
             "description": data.get("description") or text,
             "formatted_transcript": data.get("formatted_transcript") or text,
             "requires_confirmation": data.get("intent") != "balance_query",
             "mode": "openai",
         }
+        if source == "voice":
+            _attach_pending_customer_session(db, result, result["formatted_transcript"], output_language or "roman_urdu")
         _log_ai(db, source, text, json.dumps(result), settings.OPENAI_TEXT_MODEL, "success")
         return result
     except Exception as exc:
         parsed = _rule_parse_command(db, text)
+        if source == "voice":
+            _attach_pending_customer_session(db, parsed, text, output_language or "roman_urdu")
         parsed["openai_fallback_reason"] = str(exc)[:200]
         _log_ai(db, source, text, json.dumps(parsed), "rule-fallback", "fallback")
         return parsed
+
+
+def _run_stt(
+    db: Session,
+    audio_bytes: bytes,
+    filename: str,
+    output_language: str = "roman_urdu",
+) -> tuple[str, str, int]:
+    settings = get_settings()
+    if not settings.openai_configured:
+        raise HTTPException(
+            status_code=503,
+            detail="OPENAI_API_KEY is not configured in .env. Please add your OpenAI key to use voice transcription.",
+        )
+    if not audio_bytes or len(audio_bytes) < 100:
+        raise HTTPException(status_code=400, detail="Audio recording is empty or too short.")
+
+    t_start = time.perf_counter()
+    client = _get_openai_client(settings.OPENAI_API_KEY)
+    customer_names = [c.full_name for c in db.query(Customer).all()]
+    names_hint = ", ".join(customer_names)
+
+    lang_mode = (output_language or "roman_urdu").lower()
+    if lang_mode not in ("roman_urdu", "english", "urdu"):
+        lang_mode = "roman_urdu"
+
+    configured_model = settings.OPENAI_STT_MODEL.strip() or "gpt-4o-mini-transcribe"
+    # Upgrade legacy whisper-1 default to gpt-4o-mini-transcribe for ~2x faster STT + direct script control
+    stt_model = "gpt-4o-mini-transcribe" if configured_model == "whisper-1" else configured_model
+    stt_kwargs: dict = {
+        "model": stt_model,
+        "file": (filename or "voice.webm", audio_bytes),
+    }
+
+    if lang_mode == "english":
+        stt_kwargs["language"] = "en"
+        stt_kwargs["prompt"] = f"English retail khata command. Customers: {names_hint}."
+    elif lang_mode == "urdu":
+        stt_kwargs["language"] = "ur"
+        stt_kwargs["prompt"] = f"اردو کھاتہ کمانڈ۔ کسٹمرز: {names_hint}۔"
+    else:
+        stt_kwargs["prompt"] = f"Roman Urdu only (Latin alphabet). Customers: {names_hint}."
+
+    try:
+        try:
+            transcription = client.audio.transcriptions.create(**stt_kwargs)
+        except Exception:
+            stt_kwargs = {"model": "whisper-1", "file": stt_kwargs["file"]}
+            if lang_mode in ("english", "urdu"):
+                stt_kwargs["language"] = "en" if lang_mode == "english" else "ur"
+            transcription = client.audio.transcriptions.create(**stt_kwargs)
+        transcript = (transcription.text or "").strip()
+    except Exception as exc:
+        _log_ai(db, "voice", filename or "audio", str(exc), settings.OPENAI_STT_MODEL, "failed")
+        raise HTTPException(status_code=502, detail=f"Speech-to-text failed: {str(exc)[:250]}")
+
+    stt_ms = int((time.perf_counter() - t_start) * 1000)
+    return transcript, lang_mode, stt_ms
+
+
+def transcribe_voice_only(
+    db: Session,
+    audio_bytes: bytes,
+    filename: str,
+    output_language: str = "roman_urdu",
+) -> dict:
+    """Single-call fast STT endpoint returning recognized text immediately + local parse if ready."""
+    transcript, lang_mode, stt_ms = _run_stt(db, audio_bytes, filename, output_language)
+    has_urdu_script = bool(re.search(r"[\u0600-\u06FF]", transcript))
+
+    fast = _rule_parse_command(db, transcript)
+    script_matches = not (lang_mode in ("roman_urdu", "english") and has_urdu_script)
+    resolved_locally = (
+        bool(transcript)
+        and script_matches
+        and (fast["matched_customer"] is not None or fast["customer_name_detected"] is not None)
+        and (fast["amount"] is not None or fast["intent"] == "balance_query")
+    )
+    if resolved_locally:
+        fast["transcript"] = transcript
+        fast["output_language"] = lang_mode
+        fast["latency_ms"] = stt_ms
+        fast["mode"] = "stt_fast_local_extract"
+        _attach_pending_customer_session(db, fast, transcript, lang_mode)
+        _log_ai(db, "voice", transcript, json.dumps(fast), get_settings().OPENAI_STT_MODEL, "success")
+
+    return {
+        "transcript": transcript,
+        "output_language": lang_mode,
+        "stt_latency_ms": stt_ms,
+        "needs_llm_extraction": not resolved_locally,
+        "draft": fast if resolved_locally else None,
+    }
 
 
 def transcribe_and_extract_voice(
@@ -205,67 +516,22 @@ def transcribe_and_extract_voice(
     filename: str,
     output_language: str = "roman_urdu",
 ) -> dict:
-    settings = get_settings()
-    if not settings.openai_configured:
-        raise HTTPException(
-            status_code=503,
-            detail="OPENAI_API_KEY is not configured in .env. Please add your OpenAI key to use voice transcription.",
-        )
-
     t_start = time.perf_counter()
-    client = _get_openai_client(settings.OPENAI_API_KEY)
-    customer_names = [c.full_name for c in db.query(Customer).all()]
-    names_hint = ", ".join(customer_names)
-
-    lang_mode = (output_language or "roman_urdu").lower()
-    stt_kwargs: dict = {
-        "model": settings.OPENAI_STT_MODEL,
-        "file": (filename or "voice.webm", audio_bytes),
-    }
-
-    if lang_mode == "english":
-        stt_kwargs["language"] = "en"
-        stt_kwargs["prompt"] = (
-            f"AL JANNAT Store credit ledger command in English. Customers: {names_hint}. "
-            "Example: Add 500 rupees credit to Shahmeer account."
-        )
-    elif lang_mode == "urdu":
-        stt_kwargs["language"] = "ur"
-        stt_kwargs["prompt"] = (
-            f"الجنت اسٹور کھاتہ کمانڈ۔ کسٹمرز: {names_hint}۔ "
-            "مثال: شاہ میر کے اکاؤنٹ میں 500 روپے کا ادھار شامل کر دو۔"
-        )
-    else:
-        lang_mode = "roman_urdu"
-        stt_kwargs["prompt"] = (
-            f"Transcribe Pakistani speech strictly in Roman Urdu using English alphabet letters only. "
-            f"Known customers: {names_hint}. "
-            "Example: Shahmeer ke account mein 500 rupay ka udhaar add kar do."
-        )
-
-    try:
-        try:
-            transcription = client.audio.transcriptions.create(**stt_kwargs)
-        except Exception:
-            # Fallback to whisper-1 if configured STT model fails on specific audio codec
-            stt_kwargs["model"] = "whisper-1"
-            transcription = client.audio.transcriptions.create(**stt_kwargs)
-        transcript = (transcription.text or "").strip()
-    except Exception as exc:
-        _log_ai(db, "voice", filename or "audio", str(exc), settings.OPENAI_STT_MODEL, "failed")
-        raise HTTPException(status_code=502, detail=f"Speech-to-text failed: {str(exc)[:250]}")
-
+    transcript, lang_mode, stt_ms = _run_stt(db, audio_bytes, filename, output_language)
     has_urdu_script = bool(re.search(r"[\u0600-\u06FF]", transcript))
 
-    # Fast local path: skip 2nd OpenAI round-trip when script already matches & customer/amount parsed cleanly
-    if transcript and not (lang_mode in ("roman_urdu", "english") and has_urdu_script) and lang_mode != "urdu":
+    # Fast local path: skip 2nd OpenAI round-trip when script matches & customer/amount parsed cleanly
+    if transcript and not (lang_mode in ("roman_urdu", "english") and has_urdu_script):
         fast = _rule_parse_command(db, transcript)
-        if fast["matched_customer"] is not None and (fast["amount"] is not None or fast["intent"] == "balance_query"):
+        if (fast["matched_customer"] is not None or fast["customer_name_detected"] is not None) and (
+            fast["amount"] is not None or fast["intent"] == "balance_query"
+        ):
             fast["transcript"] = transcript
             fast["output_language"] = lang_mode
-            fast["latency_ms"] = int((time.perf_counter() - t_start) * 1000)
+            fast["latency_ms"] = stt_ms
             fast["mode"] = "stt_fast_local_extract"
-            _log_ai(db, "voice", transcript, json.dumps(fast), settings.OPENAI_STT_MODEL, "success")
+            _attach_pending_customer_session(db, fast, transcript, lang_mode)
+            _log_ai(db, "voice", transcript, json.dumps(fast), get_settings().OPENAI_STT_MODEL, "success")
             return fast
 
     extracted = extract_transaction_from_text(db, transcript, source="voice", output_language=lang_mode)
