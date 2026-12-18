@@ -591,8 +591,12 @@ export default function AIHubView({ customers, health, onRefresh }) {
         saved?.updated_balance !== undefined && saved?.updated_balance !== null
           ? ` Updated balance: ${formatPKR(saved.updated_balance)}.`
           : ''
+      const waNote =
+        saved?.whatsapp_status === 'failed'
+          ? ' (WhatsApp notification unavailable — ledger saved safely.)'
+          : ''
       setAiSuccess(
-        `Saved ${typeLabel} of ${formatPKR(saved?.amount ?? amtNum)} for ${saved?.customer_name || 'customer'}!${balText}`,
+        `Saved ${typeLabel} of ${formatPKR(saved?.amount ?? amtNum)} for ${saved?.customer_name || 'customer'}!${balText}${waNote}`,
       )
       await onRefresh()
     } catch (err) {

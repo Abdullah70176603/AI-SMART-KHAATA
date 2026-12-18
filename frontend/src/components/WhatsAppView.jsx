@@ -16,19 +16,35 @@ import { formatPKR, formatDatePK } from '../utils/format'
 export default function WhatsAppView({ onRefreshGlobal }) {
   const [data, setData] = useState(null)
   const [instanceStatus, setInstanceStatus] = useState(null)
+  const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState(false)
   const [notice, setNotice] = useState('')
+  const [noticeType, setNoticeType] = useState('info')
 
   const loadDashboard = useCallback(async () => {
+    setLoading(true)
     try {
-      const [res, stRes] = await Promise.all([
-        api.get('/api/whatsapp/dashboard'),
-        api.get('/api/whatsapp/instance-status'),
+      const [dashResult, statusResult] = await Promise.allSettled([
+        api.get('/api/whatsapp/dashboard', { timeout: 15000 }),
+        api.get('/api/whatsapp/instance-status', { timeout: 8000 }),
       ])
-      setData(res.data)
-      setInstanceStatus(stRes.data)
-    } catch (err) {
-      setNotice(formatApiError(err))
+      if (dashResult.status === 'fulfilled') {
+        setData(dashResult.value.data)
+      } else {
+        setNoticeType('error')
+        setNotice(formatApiError(dashResult.reason))
+      }
+      if (statusResult.status === 'fulfilled') {
+        setInstanceStatus(statusResult.value.data)
+      } else {
+        setInstanceStatus({
+          configured: true,
+          account_status: 'unreachable',
+          detail: 'Could not reach UltraMsg status endpoint; message logs remain available.',
+        })
+      }
+    } finally {
+      setLoading(false)
     }
   }, [])
 
@@ -40,11 +56,13 @@ export default function WhatsAppView({ onRefreshGlobal }) {
     setBusy(true)
     setNotice('')
     try {
-      await fn()
-      if (successMsg) setNotice(successMsg)
+      const res = await fn()
+      setNoticeType('success')
+      setNotice(typeof successMsg === 'function' ? successMsg(res?.data) : successMsg)
       await loadDashboard()
       await onRefreshGlobal?.()
     } catch (err) {
+      setNoticeType('error')
       setNotice(formatApiError(err))
     } finally {
       setBusy(false)
@@ -53,8 +71,17 @@ export default function WhatsAppView({ onRefreshGlobal }) {
 
   if (!data) {
     return (
-      <div className="saas-card p-8 text-center text-[var(--text-secondary)] text-xs">
-        Loading UltraMsg Dashboard...
+      <div className="saas-card p-8 text-center text-[var(--text-secondary)] text-xs space-y-3">
+        <p>{loading ? 'Loading UltraMsg Dashboard...' : notice || 'Unable to load WhatsApp dashboard.'}</p>
+        {!loading && (
+          <button
+            type="button"
+            onClick={loadDashboard}
+            className="btn-secondary inline-flex items-center gap-1.5 rounded-full px-4 py-1.5 text-xs"
+          >
+            <RefreshCw className="w-3.5 h-3.5" /> Retry
+          </button>
+        )}
       </div>
     )
   }
@@ -92,11 +119,15 @@ export default function WhatsAppView({ onRefreshGlobal }) {
             type="button"
             disabled={busy}
             onClick={() =>
-              runAction(() => api.post('/api/whatsapp/retry-failed'), 'Retried failed UltraMsg logs.')
+              runAction(
+                () => api.post('/api/whatsapp/retry-failed'),
+                (d) =>
+                  `Retried ${d?.retried ?? 0} failed message(s); ${d?.succeeded ?? 0} submitted successfully.`,
+              )
             }
             className="btn-secondary inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-xs"
           >
-            <RefreshCw className="w-3.5 h-3.5" />
+            <RefreshCw className={`w-3.5 h-3.5 ${busy ? 'animate-spin' : ''}`} />
             <span>Retry Failed</span>
           </button>
           {settings.pause_all_automated ? (
@@ -191,15 +222,27 @@ export default function WhatsAppView({ onRefreshGlobal }) {
 
       {notice && (
         <div
-          role="status"
+          role={noticeType === 'error' ? 'alert' : 'status'}
           className="rounded-xl border px-4 py-2.5 text-xs flex items-center gap-2"
-          style={{
-            backgroundColor: 'var(--bg-panel)',
-            borderColor: 'var(--border-strong)',
-            color: 'var(--text-main)',
-          }}
+          style={
+            noticeType === 'error'
+              ? {
+                  backgroundColor: 'var(--danger-bg)',
+                  borderColor: 'var(--danger-border)',
+                  color: 'var(--danger-text)',
+                }
+              : {
+                  backgroundColor: 'var(--bg-panel)',
+                  borderColor: 'var(--border-strong)',
+                  color: 'var(--text-main)',
+                }
+          }
         >
-          <CheckCircle2 className="w-4 h-4 text-[var(--accent-primary)]" />
+          {noticeType === 'error' ? (
+            <XCircle className="w-4 h-4 shrink-0" />
+          ) : (
+            <CheckCircle2 className="w-4 h-4 text-[var(--accent-primary)] shrink-0" />
+          )}
           <span>{notice}</span>
         </div>
       )}

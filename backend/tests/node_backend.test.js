@@ -1588,3 +1588,130 @@ test('Complete voice-to-database pipeline: OpenAI 429 fallback to Browser Speech
     await srv.close()
   }
 })
+
+test('OpenAI and UltraMsg isolation: concurrent execution, OpenAI failure isolation, and UltraMsg failure isolation', async () => {
+  const prevInst = process.env.ULTRAMSG_INSTANCE_ID
+  const prevTok = process.env.ULTRAMSG_TOKEN
+  const prevUrl = process.env.ULTRAMSG_BASE_URL
+  const prevOpenAI = process.env.OPENAI_API_KEY
+  const origFetch = globalThis.fetch
+
+  process.env.ULTRAMSG_INSTANCE_ID = 'instance777'
+  process.env.ULTRAMSG_TOKEN = 'wa-tok-777'
+  process.env.ULTRAMSG_BASE_URL = 'https://api.ultramsg.com'
+  process.env.OPENAI_API_KEY = 'sk-isolation-test'
+
+  let waShouldFail = false
+  globalThis.fetch = async (url, opts) => {
+    if (String(url).startsWith('https://api.ultramsg.com/')) {
+      if (waShouldFail) return new Response('UltraMsg Gateway Down', { status: 500 })
+      return new Response(JSON.stringify({ sent: 'true', id: 'wamid-iso-ok' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    }
+    return origFetch(url, opts)
+  }
+
+  let aiShouldFail = false
+  setOpenAIClientFactory(() => ({
+    chat: {
+      completions: {
+        create: async () => {
+          if (aiShouldFail) throw new Error('OpenAI 429 quota exceeded')
+          return { choices: [{ message: { content: 'Verified store total answer.' } }] }
+        },
+      },
+    },
+  }))
+
+  const srv = await startTestServer()
+  try {
+    // 1. Concurrent OpenAI + UltraMsg operations succeed independently
+    const [chatRes, waRes] = await Promise.all([
+      origFetch(`${srv.baseUrl}/api/ai/chatbot`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ question: 'Total outstanding balance kitna hai?' }),
+      }),
+      origFetch(`${srv.baseUrl}/api/whatsapp/send-reminder`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ customer_id: 1 }),
+      }),
+    ])
+    assert.equal(chatRes.status, 200)
+    assert.equal(waRes.status, 200)
+    assert.equal((await waRes.json()).status, 'submitted')
+
+    // 2. OpenAI failure does NOT break WhatsApp or manual customer/khata operations
+    aiShouldFail = true
+    const [chatFallback, waStillOk, manualTx] = await Promise.all([
+      origFetch(`${srv.baseUrl}/api/ai/chatbot`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ question: 'Shahmeer ka balance kitna hai?' }),
+      }),
+      origFetch(`${srv.baseUrl}/api/whatsapp/send-reminder`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ customer_id: 2 }),
+      }),
+      origFetch(`${srv.baseUrl}/api/transactions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          customer_id: 1,
+          tx_type: 'credit',
+          amount: 100,
+          description: 'Manual entry during AI outage',
+          entry_source: 'manual',
+          confirmation_status: 'confirmed',
+          send_whatsapp: false,
+        }),
+      }),
+    ])
+    assert.equal(chatFallback.status, 200)
+    assert.equal((await chatFallback.json()).mode, 'deterministic_db_fallback')
+    assert.equal(waStillOk.status, 200)
+    assert.equal((await waStillOk.json()).status, 'submitted')
+    assert.equal(manualTx.status, 201)
+    assert.equal((await manualTx.json()).updated_balance, 2180)
+
+    // 3. UltraMsg failure does NOT break manual khata save or AI operations
+    aiShouldFail = false
+    waShouldFail = true
+    const txDuringWaOutage = await origFetch(`${srv.baseUrl}/api/transactions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        customer_id: 1,
+        tx_type: 'payment',
+        amount: 180,
+        description: 'Manual payment during WA outage',
+        entry_source: 'manual',
+        confirmation_status: 'confirmed',
+        send_whatsapp: true,
+      }),
+    })
+    assert.equal(txDuringWaOutage.status, 201)
+    const txOut = await txDuringWaOutage.json()
+    assert.equal(txOut.updated_balance, 2000)
+    assert.equal(txOut.whatsapp_status, 'failed')
+
+    const aiDuringWaOutage = await origFetch(`${srv.baseUrl}/api/ai/chatbot`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ question: 'Aaj kitna udhaar diya?' }),
+    })
+    assert.equal(aiDuringWaOutage.status, 200)
+  } finally {
+    globalThis.fetch = origFetch
+    setOpenAIClientFactory(null)
+    process.env.ULTRAMSG_INSTANCE_ID = prevInst ?? ''
+    process.env.ULTRAMSG_TOKEN = prevTok ?? ''
+    process.env.ULTRAMSG_BASE_URL = prevUrl ?? ''
+    process.env.OPENAI_API_KEY = prevOpenAI ?? ''
+    await srv.close()
+  }
+})

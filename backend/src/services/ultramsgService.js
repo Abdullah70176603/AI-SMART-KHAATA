@@ -66,14 +66,14 @@ export async function getInstanceStatus() {
     return {
       configured: false,
       account_status: 'not_configured',
-      detail: 'Set ULTRAMSG_INSTANCE_ID and ULTRAMSG_TOKEN in .env.',
+      detail: 'Set ULTRAMSG_INSTANCE_ID and ULTRAMSG_TOKEN in environment variables.',
     }
   }
   const url = `${getUltramsgInstanceBaseUrl()}/instance/status?token=${encodeURIComponent(
     settings.ULTRAMSG_TOKEN,
   )}`
   try {
-    const resp = await fetch(url, { signal: AbortSignal.timeout(10000) })
+    const resp = await fetch(url, { signal: AbortSignal.timeout(5000) })
     if (!resp.ok) {
       return { configured: true, account_status: 'error', detail: `HTTP ${resp.status}` }
     }
@@ -154,7 +154,7 @@ export async function sendViaUltramsg(
     const failUpd = await db.query(
       `UPDATE message_logs SET status = 'failed', error_message = $1, updated_at = $2 WHERE id = $3 RETURNING *`,
       [
-        'UltraMsg credentials (ULTRAMSG_INSTANCE_ID / ULTRAMSG_TOKEN) are not configured in .env.',
+        'UltraMsg credentials (ULTRAMSG_INSTANCE_ID / ULTRAMSG_TOKEN) are not configured in environment variables.',
         nowKarachiParts().timestamp,
         log.id,
       ],

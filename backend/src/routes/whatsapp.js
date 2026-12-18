@@ -1,7 +1,7 @@
 import { getSettings, nowKarachiParts, toIsoLocal } from '../config.js'
 import { parseJsonBody, readRawBody } from '../http/body.js'
 import { HttpError } from '../http/router.js'
-import { computeCustomerTotals } from '../services/ledgerService.js'
+import { calculateTotalsFromRows } from '../services/ledgerService.js'
 import {
   getInstanceStatus,
   getOrCreateSettings,
@@ -19,7 +19,7 @@ export function registerWhatsappRoutes(router, db) {
 
   router.get('/api/whatsapp/dashboard', async () => {
     const setting = await getOrCreateSettings(db)
-    const [logsRes, custRes, totalRes, subRes, delRes, failRes, lastRes] = await Promise.all([
+    const [logsRes, custRes, txRes, totalRes, subRes, delRes, failRes, lastRes] = await Promise.all([
       db.query(
         `SELECT m.*, c.full_name AS customer_name
          FROM message_logs m
@@ -28,6 +28,11 @@ export function registerWhatsappRoutes(router, db) {
          LIMIT 100`,
       ),
       db.query(`SELECT * FROM customers ORDER BY id ASC`),
+      db.query(
+        `SELECT id, customer_id, tx_type, amount, reference_tx_id
+         FROM transactions
+         WHERE confirmation_status = 'confirmed'`,
+      ),
       db.query(`SELECT COUNT(*) AS cnt FROM message_logs`),
       db.query(`SELECT COUNT(*) AS cnt FROM message_logs WHERE status = 'submitted'`),
       db.query(`SELECT COUNT(*) AS cnt FROM message_logs WHERE status IN ('delivered', 'read')`),
@@ -35,10 +40,19 @@ export function registerWhatsappRoutes(router, db) {
       db.query(`SELECT created_at FROM message_logs ORDER BY created_at DESC LIMIT 1`),
     ])
 
+    const allTxs = txRes.rows
+    const txById = new Map(allTxs.map((t) => [Number(t.id), t]))
+    const txsByCust = new Map()
+    for (const t of allTxs) {
+      const cid = Number(t.customer_id)
+      if (!txsByCust.has(cid)) txsByCust.set(cid, [])
+      txsByCust.get(cid).push(t)
+    }
+
     const outstandingCustomers = []
     let pendingReminders = 0
     for (const c of custRes.rows) {
-      const totals = await computeCustomerTotals(db, c.id)
+      const totals = calculateTotalsFromRows(txsByCust.get(Number(c.id)) || [], txById)
       const bal = totals.current_balance
       if (bal > 0) {
         outstandingCustomers.push({

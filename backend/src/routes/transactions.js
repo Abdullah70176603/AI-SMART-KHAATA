@@ -68,19 +68,28 @@ export function registerTransactionRoutes(router, db) {
     const body = await parseJsonBody(req)
     const { tx, sendWhatsapp } = await recordTransaction(db, body)
     let waStatus = null
+    let waError = null
     if (
       sendWhatsapp &&
       tx.confirmation_status === 'confirmed' &&
       ['credit', 'payment'].includes(tx.tx_type)
     ) {
-      const waLog = await triggerTransactionWhatsapp(db, tx)
-      waStatus = waLog ? waLog.status : null
+      try {
+        const waLog = await triggerTransactionWhatsapp(db, tx)
+        waStatus = waLog ? waLog.status : null
+        waError = waLog?.error_message || null
+      } catch (err) {
+        // Ledger write is already committed; WhatsApp failures must never fail the transaction response
+        waStatus = 'failed'
+        waError = String(err?.message || err).slice(0, 200)
+      }
     }
     const [out, totals] = await Promise.all([
       serializeTransaction(db, tx),
       computeCustomerTotals(db, tx.customer_id),
     ])
     out.whatsapp_status = waStatus
+    if (waError) out.whatsapp_error = waError
     out.updated_balance = totals.current_balance
     return { status: 201, body: out }
   })
@@ -93,12 +102,24 @@ export function registerTransactionRoutes(router, db) {
 
     const tx = await confirmPendingTransaction(db, txId, paymentMethod)
     let waStatus = null
+    let waError = null
     if (sendWhatsapp && ['credit', 'payment'].includes(tx.tx_type)) {
-      const waLog = await triggerTransactionWhatsapp(db, tx)
-      waStatus = waLog ? waLog.status : null
+      try {
+        const waLog = await triggerTransactionWhatsapp(db, tx)
+        waStatus = waLog ? waLog.status : null
+        waError = waLog?.error_message || null
+      } catch (err) {
+        waStatus = 'failed'
+        waError = String(err?.message || err).slice(0, 200)
+      }
     }
-    const out = await serializeTransaction(db, tx)
+    const [out, totals] = await Promise.all([
+      serializeTransaction(db, tx),
+      computeCustomerTotals(db, tx.customer_id),
+    ])
     out.whatsapp_status = waStatus
+    if (waError) out.whatsapp_error = waError
+    out.updated_balance = totals.current_balance
     return { status: 200, body: out }
   })
 
