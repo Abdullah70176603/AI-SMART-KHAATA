@@ -151,9 +151,7 @@ export async function processVoiceWithFallback({
           transcript: finalTranscript,
           output_language: voiceLanguage,
         },
-        fallbackNote: skipOpenAiStt
-          ? 'OpenAI STT unavailable (HTTP 429) — using instant Browser Speech transcript.'
-          : 'Instant Browser Speech transcript parsed directly (zero STT upload delay).',
+        fallbackNote: '',
       }
     } catch (parseErr) {
       parseErr.capturedTranscript = fallbackText
@@ -240,7 +238,7 @@ export async function processVoiceWithFallback({
           transcript: finalTranscript,
           output_language: voiceLanguage,
         },
-        fallbackNote: `OpenAI STT unavailable (${reasonTag}) — recognized via Browser Speech Recognition.`,
+        fallbackNote: '',
       }
     } catch (parseErr) {
       parseErr.capturedTranscript = fallbackText

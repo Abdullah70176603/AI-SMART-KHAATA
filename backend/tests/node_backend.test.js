@@ -1557,6 +1557,8 @@ test('SpeechRecognition accumulator preserves long multi-session speech, short c
   assert.equal(sttCalls, 1)
   assert.equal(immediate.source, 'browser_speech_immediate')
   assert.equal(immediate.draft.amount, 500)
+  assert.equal(immediate.fallbackNote, '')
+  assert.equal(String(immediate.fallbackNote).includes('zero STT'), false)
 
   // Subsequent command during cooldown skips dead 429 STT completely
   const second = await processVoiceWithFallback({

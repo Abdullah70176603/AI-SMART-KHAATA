@@ -88,6 +88,7 @@ export default function AIHubView({ customers, health, onRefresh }) {
       }
     })(),
   )
+  const sttNoticeTimerRef = useRef(null)
   const timerRef = useRef(null)
   const chunksRef = useRef([])
   const inFlightVoiceRef = useRef(false)
@@ -97,6 +98,7 @@ export default function AIHubView({ customers, health, onRefresh }) {
       userStoppedRef.current = true
       recordingActiveRef.current = false
       if (timerRef.current) clearInterval(timerRef.current)
+      if (sttNoticeTimerRef.current) clearTimeout(sttNoticeTimerRef.current)
       if (speechRestartTimerRef.current) clearTimeout(speechRestartTimerRef.current)
       try {
         speechRecRef.current?.stop()
@@ -229,6 +231,17 @@ export default function AIHubView({ customers, health, onRefresh }) {
     return candidates.find((m) => typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(m))
   }
 
+  const showTemporarySttNotice = (msg, durationMs = 3000) => {
+    if (sttNoticeTimerRef.current) clearTimeout(sttNoticeTimerRef.current)
+    setSttNotice(msg)
+    if (durationMs > 0) {
+      sttNoticeTimerRef.current = setTimeout(() => {
+        setSttNotice('')
+        sttNoticeTimerRef.current = null
+      }, durationMs)
+    }
+  }
+
   const processVoiceBlob = async (blob, filename = 'voice-entry.webm', browserTranscript = '') => {
     if (inFlightVoiceRef.current) return
     const cleanBrowserText = String(browserTranscript || '').trim()
@@ -255,11 +268,7 @@ export default function AIHubView({ customers, health, onRefresh }) {
     const skipOpenAi = noServerSttConfigured || Date.now() < openAiSttCooldownUntilRef.current
     const hasValidBrowserTranscript = cleanBrowserText.length >= 2
     const preferBrowserImmediate = hasValidBrowserTranscript && !health?.groq_configured
-    setProcessingStage(
-      preferBrowserImmediate || skipOpenAi
-        ? 'Parsing captured speech transcript...'
-        : 'Uploading & transcribing speech...',
-    )
+    setProcessingStage('Processing voice...')
     try {
       const outcome = await processVoiceWithFallback({
         audioBlob: blob,
@@ -295,7 +304,7 @@ export default function AIHubView({ customers, health, onRefresh }) {
           }
         },
         parseText: async (textCmd, lang) => {
-          setProcessingStage('Parsing command & checking database...')
+          setProcessingStage('Processing voice...')
           const controller = new AbortController()
           const abortTid = setTimeout(() => controller.abort(), 12000)
           try {
@@ -311,10 +320,11 @@ export default function AIHubView({ customers, health, onRefresh }) {
         },
       })
 
-      setRecognizedText(outcome.transcript || cleanBrowserText || '')
+      const finalTranscript = outcome.transcript || cleanBrowserText || ''
+      setRecognizedText(finalTranscript)
       setSttLatencyMs(outcome.sttLatencyMs)
-      if (outcome.fallbackNote) {
-        setSttNotice(outcome.fallbackNote)
+      if (finalTranscript) {
+        showTemporarySttNotice('Transcript ready', 3000)
       }
       if (outcome.draft) {
         populateDraft(outcome.draft, 'voice')
@@ -422,12 +432,10 @@ export default function AIHubView({ customers, health, onRefresh }) {
       if (!shouldRestartSpeechRecognition(code, userStoppedRef.current)) {
         speechCanRestartRef.current = false
         if (code === 'not-allowed' || code === 'service-not-allowed') {
-          setSttNotice('Browser speech recognition permission was blocked. Allow microphone access in Chrome/Edge.')
-        } else if (code === 'audio-capture') {
-          setSttNotice('No active microphone detected by browser speech recognition.')
+          showTemporarySttNotice('Microphone permission denied', 5000)
+        } else if (code === 'audio-capture' || code === 'language-not-supported') {
+          showTemporarySttNotice('Voice recognition unavailable', 5000)
         }
-      } else if (code === 'network') {
-        setSttNotice('Browser speech recognition had a brief network glitch — reconnecting automatically...')
       }
     }
 
@@ -544,7 +552,7 @@ export default function AIHubView({ customers, health, onRefresh }) {
       clearTimeout(speechRestartTimerRef.current)
       speechRestartTimerRef.current = null
     }
-    setProcessingStage('Finalizing speech transcript...')
+    setProcessingStage('Processing voice...')
 
     // 1. Wait cleanly for SpeechRecognition final onresult/onend (bounded at 900ms)
     const activeRec = speechRecRef.current
@@ -1104,7 +1112,7 @@ export default function AIHubView({ customers, health, onRefresh }) {
               {recording && (
                 <div className="space-y-1">
                   <p className="text-[11px] font-semibold text-[var(--accent-primary)]">
-                    Listening now — speak clearly in Urdu, Roman Urdu, or English...
+                    Listening...
                   </p>
                   {liveInterimText && (
                     <p className="text-[11px] text-[var(--text-main)] bg-[var(--bg-card)] border border-[var(--border-color)] rounded-lg px-2.5 py-1.5 italic">
