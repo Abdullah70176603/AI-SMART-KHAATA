@@ -1807,6 +1807,20 @@ test('Conversational AI Shop Manager: OpenAI tool-calling, multi-turn follow-ups
       assert.equal(p.amount, expAmt, `Failed amount for: ${cmd}`)
       assert.notEqual(p.new_customer_required, true, `Must not treat existing customer as new: ${cmd}`)
     }
+
+    // Multi-word name "Abdullah Hasan 500" must NOT auto-select single-word "Hassan"
+    const abdullah = await (
+      await fetch(`${srv.baseUrl}/api/ai/parse-text`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ command: 'Abdullah Hasan 500', source: 'voice' }),
+      })
+    ).json()
+    assert.equal(abdullah.matched_customer, null)
+    assert.equal(abdullah.customer_name_detected, 'Abdullah Hasan')
+    assert.equal(abdullah.amount, 500)
+    assert.equal(abdullah.ambiguous_customer, true)
+    assert.equal(abdullah.candidate_customers[0].full_name, 'Hassan')
   } finally {
     setOpenAIClientFactory(null)
     process.env.OPENAI_API_KEY = prevOpenAI ?? ''

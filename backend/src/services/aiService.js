@@ -87,8 +87,8 @@ const FILLER_AND_COMMAND_WORDS = new Set([
   'ka', 'ke', 'ki', 'ko', 'ne', 'se', 'mein', 'me', 'par', 'pe', 'for', 'to', 'of', 'the', 'is',
   'are', 'how', 'much', 'does', 'owe', 'owes', 'remaining', 'total', 'balance', 'kitna', 'kitne',
   'kitni', 'baqi', 'baki', 'hisaab', 'hisab', 'paise', 'paisay', 'rupay', 'rupees', 'pkr', 'rs',
-  'hai', 'hain', 'hua', 'hui', 'huay', 'diye', 'diya', 'wapas', 'jama', 'karwaye', 'kiye',
-  'aur', 'and', 'aaj', 'today', 'abhi', 'likh', 'lo', 'kya', 'kis', 'kisi', 'kaun', 'sab',
+  'hai', 'hain', 'hua', 'hui', 'huay', 'diye', 'diya', 'di', 'wapas', 'wapis', 'jama', 'karwaye', 'karwaya', 'kiye',
+  'kardi', 'kardiye', 'bheja', 'bheje', 'liya', 'liye', 'lena', 'aur', 'and', 'aaj', 'today', 'abhi', 'likh', 'lo', 'kya', 'kis', 'kisi', 'kaun', 'sab',
 ])
 
 function phoneticKey(word) {
@@ -214,7 +214,12 @@ export async function resolveCustomerCandidates(db, inputTextOrName, preloadedCu
 
   const scored = []
   for (const c of customers) {
-    const { score, matchType, matchedWord } = scoreNameSimilarity(rawTokens, c.full_name)
+    let { score, matchType, matchedWord } = scoreNameSimilarity(rawTokens, c.full_name)
+    const custTokens = c.full_name.toLowerCase().trim().split(/\s+/).filter((t) => t.length >= 2)
+    // Never auto-merge a multi-word name (e.g. "Abdullah Hasan") into a single-word customer ("Hassan")
+    if (matchType !== 'exact' && rawTokens.length >= 2 && custTokens.length === 1 && score >= 0.68) {
+      score = Math.min(score, 0.72)
+    }
     if (score >= 0.68) {
       scored.push({ customer: c, score, matchType, matchedWord })
     }
@@ -267,7 +272,10 @@ export async function resolveCustomerCandidates(db, inputTextOrName, preloadedCu
     matched_customer: null,
     candidates,
     ambiguous_customer: true,
-    match_note: `Multiple possible customer matches found (${candidates.map((c) => c.full_name).join(', ')}). Please select the correct customer.`,
+    match_note:
+      candidates.length === 1
+        ? `Uncertain match: "${candidates[0].matched_word}" resembles ${candidates[0].full_name}. Click "${candidates[0].full_name}" below if intended, or add as a new customer.`
+        : `Multiple possible customer matches found (${candidates.map((c) => c.full_name).join(', ')}). Please select the correct customer.`,
   }
 }
 
@@ -333,7 +341,17 @@ export async function ruleParseCommand(db, text, preloadedCustomers = null) {
       const engHint = strippedRaw.match(
         /\b(?:to|for|does)\s+([A-Za-z][A-Za-z\s'-]{1,40}?)(?:'s)?\s+(?:account|khata|owe|balance)\b/i,
       )
-      if (engHint) detectedName = engHint[1].trim()
+      if (engHint) {
+        detectedName = engHint[1].trim()
+      } else {
+        const leadingName = strippedRaw.match(
+          /^\s*([A-Za-z\u0600-\u06FF]+(?:\s+[A-Za-z\u0600-\u06FF]+){0,2}?)(?=\s+(?:rs\.?|pkr|\d))/i,
+        )
+        if (leadingName) {
+          const candidatePhrase = cleanCommandNamePhrase(leadingName[1])
+          if (candidatePhrase) detectedName = candidatePhrase
+        }
+      }
     }
   }
 
