@@ -9,6 +9,7 @@ import {
   serializeTransaction,
   serializeTransactionFromMap,
 } from '../services/ledgerService.js'
+import { triggerTransactionWhatsApp } from '../services/whatsappService.js'
 
 export function registerTransactionRoutes(router, db) {
   router.get('/api/transactions', async (_req, ctx) => {
@@ -65,12 +66,28 @@ export function registerTransactionRoutes(router, db) {
 
   router.post('/api/transactions', async (req) => {
     const body = await parseJsonBody(req)
-    const { tx } = await recordTransaction(db, body)
+    const { tx, sendWhatsapp } = await recordTransaction(db, body)
+    let waResult = null
+    if (
+      sendWhatsapp &&
+      tx.confirmation_status === 'confirmed' &&
+      ['credit', 'payment'].includes(tx.tx_type)
+    ) {
+      try {
+        waResult = await triggerTransactionWhatsApp(db, tx)
+      } catch (err) {
+        waResult = { status: 'failed', error_message: String(err?.message || err).slice(0, 160) }
+      }
+    }
     const [out, totals] = await Promise.all([
       serializeTransaction(db, tx),
       computeCustomerTotals(db, tx.customer_id),
     ])
     out.updated_balance = totals.current_balance
+    if (waResult) {
+      out.whatsapp_status = waResult.status
+      if (waResult.error_message) out.whatsapp_error = waResult.error_message
+    }
     return { status: 201, body: out }
   })
 
@@ -78,13 +95,26 @@ export function registerTransactionRoutes(router, db) {
     const txId = Number(ctx.params.tx_id)
     if (!Number.isInteger(txId) || txId <= 0) throw new HttpError(422, 'Invalid tx_id.')
     const paymentMethod = ctx.query.get('payment_method') || 'cash'
+    const sendWhatsapp = ctx.query.get('send_whatsapp') !== 'false'
 
     const tx = await confirmPendingTransaction(db, txId, paymentMethod)
+    let waResult = null
+    if (sendWhatsapp && ['credit', 'payment'].includes(tx.tx_type)) {
+      try {
+        waResult = await triggerTransactionWhatsApp(db, tx)
+      } catch (err) {
+        waResult = { status: 'failed', error_message: String(err?.message || err).slice(0, 160) }
+      }
+    }
     const [out, totals] = await Promise.all([
       serializeTransaction(db, tx),
       computeCustomerTotals(db, tx.customer_id),
     ])
     out.updated_balance = totals.current_balance
+    if (waResult) {
+      out.whatsapp_status = waResult.status
+      if (waResult.error_message) out.whatsapp_error = waResult.error_message
+    }
     return { status: 200, body: out }
   })
 

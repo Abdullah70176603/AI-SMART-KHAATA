@@ -263,7 +263,7 @@ export async function recordTransaction(db, rawBody) {
         `SELECT * FROM transactions WHERE idempotency_key = $1 LIMIT 1`,
         [payload.idempotency_key],
       )
-      if (idemRes.rows[0]) return { tx: idemRes.rows[0] }
+      if (idemRes.rows[0]) return { tx: idemRes.rows[0], sendWhatsapp: false }
     }
 
     const now = nowKarachiParts()
@@ -364,7 +364,7 @@ export async function recordTransaction(db, rawBody) {
       entry_source: tx.entry_source,
     })
 
-    return { tx }
+    return { tx, sendWhatsapp: payload.send_whatsapp }
   })
 }
 

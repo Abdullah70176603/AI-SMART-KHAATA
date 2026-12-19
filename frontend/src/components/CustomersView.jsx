@@ -380,6 +380,22 @@ export default function CustomersView({
                   - Payment
                 </button>
               </div>
+              <button
+                type="button"
+                onClick={async () => {
+                  setError('')
+                  setSuccessMsg('')
+                  try {
+                    const r = await api.post(`/api/whatsapp/send-customer/${selectedCustomer.id}`, {})
+                    setSuccessMsg(`WhatsApp balance reminder submitted to ${r.data.to}.`)
+                  } catch (err) {
+                    setError(formatApiError(err))
+                  }
+                }}
+                className="btn-secondary w-full rounded-full py-1.5 text-xs"
+              >
+                Send WhatsApp Balance Notice
+              </button>
 
               <div>
                 <div className="flex items-center gap-1.5 text-xs font-bold text-[var(--text-main)] mb-2">

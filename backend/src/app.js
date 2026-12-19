@@ -6,6 +6,7 @@ import { registerCustomerRoutes } from './routes/customers.js'
 import { registerDashboardRoutes } from './routes/dashboard.js'
 import { registerMlRoutes } from './routes/ml.js'
 import { registerTransactionRoutes } from './routes/transactions.js'
+import { registerWhatsappRoutes } from './routes/whatsapp.js'
 
 export function createRequestHandler(db) {
   const router = new PureRouter()
@@ -31,6 +32,7 @@ export function createRequestHandler(db) {
         database_configured: Boolean(s.DATABASE_URL),
         openai_configured: s.openai_configured,
         groq_configured: s.groq_configured,
+        ultramsg_configured: s.ultramsg_configured,
         stt_provider: s.stt_provider,
       },
     }
@@ -39,6 +41,7 @@ export function createRequestHandler(db) {
   registerDashboardRoutes(router, db)
   registerCustomerRoutes(router, db)
   registerTransactionRoutes(router, db)
+  registerWhatsappRoutes(router, db)
   registerAiRoutes(router, db)
   registerMlRoutes(router, db)
 

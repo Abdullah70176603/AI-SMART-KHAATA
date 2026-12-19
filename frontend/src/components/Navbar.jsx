@@ -1,4 +1,5 @@
 import React, { useState } from 'react'
+import api from '../api/client'
 import {
   LayoutDashboard,
   Users,
@@ -38,6 +39,23 @@ export default function Navbar({
   onCloseMobile = () => {},
 }) {
   const currentTab = NAV_TABS.find((t) => t.id === activeTab) || NAV_TABS[0]
+  const [waTesting, setWaTesting] = useState(false)
+  const [waTestResult, setWaTestResult] = useState(null)
+
+  const handleTestWhatsApp = async () => {
+    if (waTesting) return
+    setWaTesting(true)
+    try {
+      const res = await api.post('/api/whatsapp/test-connection', {}, { timeout: 10000 })
+      setWaTestResult(res.data)
+    } catch {
+      setWaTestResult({ status: 'connection_error', detail: 'Request failed.' })
+    } finally {
+      setWaTesting(false)
+    }
+  }
+
+  const effectiveWaStatus = waTestResult?.status || (health ? (health.ultramsg_configured ? 'connected' : 'not_configured') : null)
 
   const selectTab = (id) => {
     onTabChange(id)
@@ -114,6 +132,37 @@ export default function Navbar({
               </span>
             )}
           </div>
+          <div className="flex items-center justify-between text-[var(--text-secondary)]">
+            <span>WhatsApp</span>
+            {!effectiveWaStatus ? (
+              <span className="font-semibold text-[var(--text-secondary)]">Checking...</span>
+            ) : effectiveWaStatus === 'connected' ? (
+              <span className="inline-flex items-center gap-1 font-semibold text-[var(--success-text)]">
+                <CheckCircle2 className="w-3.5 h-3.5" /> Connected
+              </span>
+            ) : effectiveWaStatus === 'connection_error' ? (
+              <span className="inline-flex items-center gap-1 font-semibold text-[var(--danger-text)]">
+                <AlertTriangle className="w-3.5 h-3.5" /> Connection Error
+              </span>
+            ) : (
+              <span className="inline-flex items-center gap-1 font-semibold text-[var(--warn-text)]">
+                <AlertTriangle className="w-3.5 h-3.5" /> Not Configured
+              </span>
+            )}
+          </div>
+          <button
+            type="button"
+            disabled={waTesting}
+            onClick={handleTestWhatsApp}
+            className="w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-main)] hover:bg-[var(--bg-hover)] py-1.5 text-[10px] font-semibold text-[var(--text-main)] transition disabled:opacity-50"
+          >
+            {waTesting ? 'Testing WhatsApp...' : 'Test WhatsApp Connection'}
+          </button>
+          {waTestResult?.detail && (
+            <p className="text-[10px] text-[var(--text-secondary)] truncate" title={waTestResult.detail}>
+              {waTestResult.detail}
+            </p>
+          )}
           <div className="pt-1 border-t border-[var(--border-color)] text-[10px] text-[var(--text-secondary)]">
             Currency: PKR (Rs.) • Asia/Karachi
           </div>

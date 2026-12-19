@@ -18,6 +18,7 @@ export default function TransactionModal({
   const [amount, setAmount] = useState('')
   const [description, setDescription] = useState('')
   const [paymentMethod, setPaymentMethod] = useState('cash')
+  const [sendWhatsapp, setSendWhatsapp] = useState(true)
   const [error, setError] = useState('')
   const [submitting, setSubmitting] = useState(false)
 
@@ -28,6 +29,7 @@ export default function TransactionModal({
       setAmount('')
       setDescription('')
       setPaymentMethod('cash')
+      setSendWhatsapp(true)
       setError('')
     }
   }, [isOpen, initialType, initialCustomerId, customers])
@@ -53,6 +55,7 @@ export default function TransactionModal({
         entry_source: 'manual',
         confirmation_status: 'confirmed',
         payment_method: paymentMethod,
+        send_whatsapp: sendWhatsapp,
       })
       await onSuccess()
       onClose()
@@ -172,15 +175,30 @@ export default function TransactionModal({
           </div>
 
           {selectedCust && (
-            <div className="saas-panel p-3 text-[11px]">
+            <div className="saas-panel p-3 text-[11px] space-y-1">
               <div className="flex justify-between">
                 <span className="text-[var(--text-secondary)]">Current Balance:</span>
                 <span className="font-bold text-[var(--text-main)]">
                   {formatPKR(selectedCust.current_balance)}
                 </span>
               </div>
+              <div className="flex justify-between">
+                <span className="text-[var(--text-secondary)]">WhatsApp Receipt:</span>
+                <span className="font-semibold text-[var(--text-main)]">
+                  {selectedCust.whatsapp_consent ? 'Opted In' : 'Not Opted In'}
+                </span>
+              </div>
             </div>
           )}
+
+          <label className="flex items-center gap-2 text-[var(--text-main)] cursor-pointer pt-1">
+            <input
+              type="checkbox"
+              checked={sendWhatsapp}
+              onChange={(e) => setSendWhatsapp(e.target.checked)}
+            />
+            <span>Send WhatsApp receipt (if customer opted in)</span>
+          </label>
 
           <div className="flex justify-end gap-2 pt-3">
             <button type="button" onClick={onClose} className="btn-secondary px-4 py-2 rounded-full">

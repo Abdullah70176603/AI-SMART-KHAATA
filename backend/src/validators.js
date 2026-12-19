@@ -137,6 +137,7 @@ export function validateTransactionCreate(body) {
     idempotency_key: body.idempotency_key ? String(body.idempotency_key).slice(0, 120) : null,
     allow_duplicate: Boolean(body.allow_duplicate ?? false),
     is_demo: Boolean(body.is_demo ?? false),
+    send_whatsapp: body.send_whatsapp === undefined ? true : Boolean(body.send_whatsapp),
   }
 }
 

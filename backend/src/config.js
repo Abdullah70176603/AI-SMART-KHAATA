@@ -41,6 +41,9 @@ export function getSettings() {
   const OPENAI_STT_MODEL = (process.env.OPENAI_STT_MODEL || 'gpt-4o-mini-transcribe').trim()
   const GROQ_API_KEY = (process.env.GROQ_API_KEY || '').trim()
   const GROQ_STT_MODEL = (process.env.GROQ_STT_MODEL || 'whisper-large-v3-turbo').trim()
+  const ULTRAMSG_INSTANCE_ID = (process.env.ULTRAMSG_INSTANCE_ID || '').trim()
+  const ULTRAMSG_TOKEN = (process.env.ULTRAMSG_TOKEN || '').trim()
+  const ULTRAMSG_ENABLED = String(process.env.ULTRAMSG_ENABLED ?? 'true').trim().toLowerCase() !== 'false'
 
   const DATABASE_URL = (process.env.DATABASE_URL || '').trim()
   const APP_TIMEZONE = (process.env.APP_TIMEZONE || 'Asia/Karachi').trim()
@@ -63,6 +66,9 @@ export function getSettings() {
     OPENAI_STT_MODEL,
     GROQ_API_KEY,
     GROQ_STT_MODEL,
+    ULTRAMSG_INSTANCE_ID,
+    ULTRAMSG_TOKEN,
+    ULTRAMSG_ENABLED,
     DATABASE_URL,
     APP_TIMEZONE,
     CORS_ORIGINS,
@@ -70,6 +76,7 @@ export function getSettings() {
     cors_origin_list: [...corsSet],
     openai_configured: Boolean(OPENAI_API_KEY),
     groq_configured: Boolean(GROQ_API_KEY),
+    ultramsg_configured: Boolean(ULTRAMSG_ENABLED && ULTRAMSG_INSTANCE_ID && ULTRAMSG_TOKEN),
     stt_provider: GROQ_API_KEY ? 'groq' : OPENAI_API_KEY ? 'openai' : 'none',
   }
 }

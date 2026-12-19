@@ -15,6 +15,11 @@ import { normalizePgConnectionString } from '../src/db.js'
 import { sanitizeError, topologicalSortTransactions } from '../migrate_pg_to_neon.js'
 import { seedInitialData } from '../src/services/ledgerService.js'
 import { setOpenAIClientFactory } from '../src/services/aiService.js'
+import {
+  formatPakistaniWhatsAppNumber,
+  sendWhatsAppMessage,
+  triggerTransactionWhatsApp,
+} from '../src/services/whatsappService.js'
 
 /**
  * Lightweight in-memory SQL store implementing the exact queries used by the Node.js services,
@@ -449,6 +454,7 @@ function createInMemoryDb() {
       }
     }
     if (q.startsWith('INSERT INTO message_logs')) {
+      const hasFullCols = params.length >= 10
       const row = {
         id: seq.message_logs++,
         customer_id: Number(params[0]),
@@ -457,13 +463,13 @@ function createInMemoryDb() {
         message_type: params[2],
         recipient_phone: params[3],
         message_body: params[4],
-        provider_message_id: null,
-        status: 'queued',
-        error_message: null,
+        provider_message_id: hasFullCols ? params[5] : null,
+        status: hasFullCols ? params[6] : 'queued',
+        error_message: hasFullCols ? params[7] : null,
         retry_count: 0,
-        dedup_key: params[5],
-        created_at: params[6],
-        updated_at: params[6],
+        dedup_key: hasFullCols ? params[8] : params[5],
+        created_at: hasFullCols ? params[9] : params[6],
+        updated_at: hasFullCols ? params[9] : params[6],
       }
       tables.message_logs.push(row)
       return { rows: [cloneRow(row)] }
@@ -1149,11 +1155,11 @@ test('Vercel serverless catch-all handler: URL normalization, pre-parsed JSON re
     assert.equal(postRes.status, 201)
     assert.equal((await postRes.json()).full_name, 'Zain Vercel')
 
-    // 4. WhatsApp & cron routes cleanly removed (404) and omitted from health/dashboard
+    // 4. Health reports ultramsg_configured boolean and /api/whatsapp/status responds cleanly
     const hBody = await (await fetch(`${baseUrl}/api/health`)).json()
-    assert.equal('ultramsg_configured' in hBody, false)
-    const waGone = await fetch(`${baseUrl}/api/whatsapp/dashboard`)
-    assert.equal(waGone.status, 404)
+    assert.equal(typeof hBody.ultramsg_configured, 'boolean')
+    const waStat = await fetch(`${baseUrl}/api/whatsapp/status`)
+    assert.equal(waStat.status, 200)
     const cronGone = await fetch(`${baseUrl}/api/cron/reminders`)
     assert.equal(cronGone.status, 404)
   } finally {
@@ -1452,6 +1458,7 @@ test('Manual khata remains fully functional when OpenAI fails or quota is exceed
           description: 'Manual entry during AI outage',
           entry_source: 'manual',
           confirmation_status: 'confirmed',
+          send_whatsapp: false,
         }),
       }),
     ])
@@ -1893,5 +1900,132 @@ test('Conversational AI Shop Manager: OpenAI tool-calling, multi-turn follow-ups
     setOpenAIClientFactory(null)
     process.env.OPENAI_API_KEY = prevOpenAI ?? ''
     await srv.close()
+  }
+})
+
+test('UltraMsg WhatsApp integration: phone normalization, missing config, API failure, success, dedup, and post-commit ledger isolation', async () => {
+  const prevInst = process.env.ULTRAMSG_INSTANCE_ID
+  const prevTok = process.env.ULTRAMSG_TOKEN
+  const prevEn = process.env.ULTRAMSG_ENABLED
+  const origFetch = globalThis.fetch
+
+  try {
+    // 1. Valid Pakistani phone normalization
+    assert.equal(formatPakistaniWhatsAppNumber('03001234567'), '+923001234567')
+    assert.equal(formatPakistaniWhatsAppNumber('923036584161'), '+923036584161')
+    assert.equal(formatPakistaniWhatsAppNumber('+92 323-4192872'), '+923234192872')
+
+    // 2. Invalid phone number
+    assert.throws(() => formatPakistaniWhatsAppNumber('12345'), /Invalid Pakistani mobile number/)
+
+    // 3. Missing API credentials
+    process.env.ULTRAMSG_INSTANCE_ID = ''
+    process.env.ULTRAMSG_TOKEN = ''
+    process.env.ULTRAMSG_ENABLED = 'true'
+    const missingRes = await sendWhatsAppMessage('03001234567', 'Hello')
+    assert.equal(missingRes.ok, false)
+    assert.equal(missingRes.status, 'not_configured')
+
+    // Configure mocked UltraMsg credentials
+    process.env.ULTRAMSG_INSTANCE_ID = 'instance_test_99'
+    process.env.ULTRAMSG_TOKEN = 'tok_secret_never_logged'
+
+    // Invalid phone with configured creds returns invalid_phone cleanly
+    const badPhoneRes = await sendWhatsAppMessage('abc', 'Hello')
+    assert.equal(badPhoneRes.ok, false)
+    assert.equal(badPhoneRes.status, 'invalid_phone')
+
+    // 4. UltraMsg API failure (HTTP 500)
+    let failNext = true
+    let capturedForm = null
+    let sendCount = 0
+    globalThis.fetch = async (url, opts) => {
+      if (String(url).includes('api.ultramsg.com/instance_test_99/messages/chat')) {
+        sendCount += 1
+        capturedForm = new URLSearchParams(opts.body)
+        if (failNext) {
+          return new Response(JSON.stringify({ error: 'Gateway unavailable' }), { status: 500 })
+        }
+        return new Response(JSON.stringify({ sent: 'true', id: 'um_msg_777' }), { status: 200 })
+      }
+      if (String(url).includes('api.ultramsg.com/instance_test_99/instance/status')) {
+        return new Response(JSON.stringify({ status: { accountStatus: { status: 'authenticated' } } }), { status: 200 })
+      }
+      return origFetch(url, opts)
+    }
+
+    const failMsg = await sendWhatsAppMessage('03001234567', 'Test fail')
+    assert.equal(failMsg.ok, false)
+    assert.equal(failMsg.status, 'failed')
+    assert.equal(capturedForm.get('token'), 'tok_secret_never_logged')
+    assert.equal(capturedForm.get('to'), '+923001234567')
+
+    // 5. Successful WhatsApp message & connection test
+    failNext = false
+    const okMsg = await sendWhatsAppMessage('03001234567', 'AL JANNAT STORE Receipt')
+    assert.equal(okMsg.ok, true)
+    assert.equal(okMsg.status, 'submitted')
+    assert.equal(okMsg.provider_message_id, 'um_msg_777')
+
+    const srv = await startTestServer()
+    try {
+      const connRes = await (await origFetch(`${srv.baseUrl}/api/whatsapp/test-connection`, { method: 'POST' })).json()
+      assert.equal(connRes.status, 'connected')
+      assert.equal(JSON.stringify(connRes).includes('tok_secret_never_logged'), false)
+
+      // 6. WhatsApp failure after successful ledger save NEVER rolls back ledger
+      failNext = true
+      const txFailWa = await origFetch(`${srv.baseUrl}/api/transactions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          customer_id: 1,
+          tx_type: 'credit',
+          amount: 500,
+          description: 'Credit during WA outage',
+          entry_source: 'manual',
+          confirmation_status: 'confirmed',
+          send_whatsapp: true,
+        }),
+      })
+      assert.equal(txFailWa.status, 201)
+      const txFailOut = await txFailWa.json()
+      assert.equal(txFailOut.updated_balance, 2580)
+      assert.equal(txFailOut.whatsapp_status, 'failed')
+
+      // 7. Successful credit transaction receipt + duplicate notification prevention
+      failNext = false
+      const beforeSends = sendCount
+      const txOk = await origFetch(`${srv.baseUrl}/api/transactions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          customer_id: 1,
+          tx_type: 'payment',
+          amount: 580,
+          description: 'Payment with WA receipt',
+          entry_source: 'manual',
+          confirmation_status: 'confirmed',
+          send_whatsapp: true,
+        }),
+      })
+      assert.equal(txOk.status, 201)
+      const txOkOut = await txOk.json()
+      assert.equal(txOkOut.updated_balance, 2000)
+      assert.equal(txOkOut.whatsapp_status, 'submitted')
+      assert.equal(sendCount, beforeSends + 1)
+
+      // Calling triggerTransactionWhatsApp a second time for the same tx must be deduplicated
+      const dupCheck = await triggerTransactionWhatsApp(srv.db, txOkOut)
+      assert.equal(dupCheck.status, 'duplicate_prevented')
+      assert.equal(sendCount, beforeSends + 1)
+    } finally {
+      await srv.close()
+    }
+  } finally {
+    globalThis.fetch = origFetch
+    process.env.ULTRAMSG_INSTANCE_ID = prevInst ?? ''
+    process.env.ULTRAMSG_TOKEN = prevTok ?? ''
+    process.env.ULTRAMSG_ENABLED = prevEn ?? ''
   }
 })
