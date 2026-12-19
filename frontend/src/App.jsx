@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useCallback } from 'react'
+import React, { useEffect, useState, useCallback, useRef } from 'react'
 import { AlertCircle } from 'lucide-react'
 import api from './api/client'
 import Navbar, { TopHeader } from './components/Navbar'
@@ -9,43 +9,104 @@ import AIHubView from './components/AIHubView'
 import MLAnalyticsView from './components/MLAnalyticsView'
 import TransactionModal from './components/TransactionModal'
 
+const CACHE_KEY = 'aj_store_cache_v1'
+
+function readDashboardCache() {
+  try {
+    const raw = localStorage.getItem(CACHE_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw)
+    return parsed && typeof parsed === 'object' ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+function writeDashboardCache(patch) {
+  try {
+    const existing = readDashboardCache() || {}
+    localStorage.setItem(
+      CACHE_KEY,
+      JSON.stringify({ ...existing, ...patch, cachedAt: Date.now() }),
+    )
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
 export default function App() {
+  const initialCache = useRef(readDashboardCache()).current
   const [activeTab, setActiveTab] = useState('dashboard')
-  const [health, setHealth] = useState(null)
-  const [summary, setSummary] = useState(null)
-  const [customers, setCustomers] = useState([])
-  const [transactions, setTransactions] = useState([])
+  const [health, setHealth] = useState(initialCache?.health ?? null)
+  const [summary, setSummary] = useState(initialCache?.summary ?? null)
+  const [customers, setCustomers] = useState(initialCache?.customers ?? [])
+  const [transactions, setTransactions] = useState(initialCache?.transactions ?? [])
   const [selectedCustomer, setSelectedCustomer] = useState(null)
   const [modalOpen, setModalOpen] = useState(false)
   const [modalType, setModalType] = useState('credit')
   const [modalCustomerId, setModalCustomerId] = useState('')
   const [backendError, setBackendError] = useState('')
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
+  const fetchControllerRef = useRef(null)
 
   const fetchAll = useCallback(async () => {
-    try {
-      setBackendError('')
-      const [hRes, sRes, cRes, tRes] = await Promise.all([
-        api.get('/api/health'),
-        api.get('/api/dashboard/summary'),
-        api.get('/api/customers'),
-        api.get('/api/transactions?limit=150'),
-      ])
-      setHealth(hRes.data)
-      setSummary(sRes.data)
-      setCustomers(cRes.data)
-      setTransactions(tRes.data)
+    if (fetchControllerRef.current) {
+      fetchControllerRef.current.abort()
+    }
+    const controller = new AbortController()
+    fetchControllerRef.current = controller
+    const reqOpts = { timeout: 12000, signal: controller.signal }
+
+    setBackendError('')
+
+    const pHealth = api.get('/api/health', reqOpts).then((res) => {
+      if (controller.signal.aborted) return res.data
+      setHealth(res.data)
+      writeDashboardCache({ health: res.data })
+      return res.data
+    })
+
+    const pSummary = api.get('/api/dashboard/summary', reqOpts).then((res) => {
+      if (controller.signal.aborted) return res.data
+      setSummary(res.data)
+      writeDashboardCache({ summary: res.data })
+      return res.data
+    })
+
+    const pCustomers = api.get('/api/customers', reqOpts).then((res) => {
+      if (controller.signal.aborted) return res.data
+      setCustomers(res.data)
+      writeDashboardCache({ customers: res.data })
       setSelectedCustomer((prev) => {
         if (!prev) return null
-        return cRes.data.find((c) => c.id === prev.id) || null
+        return res.data.find((c) => c.id === prev.id) || null
       })
-    } catch {
-      setBackendError('Unable to reach backend API. Ensure Node.js backend is running.')
+      return res.data
+    })
+
+    const pTransactions = api.get('/api/transactions?limit=150', reqOpts).then((res) => {
+      if (controller.signal.aborted) return res.data
+      setTransactions(res.data)
+      writeDashboardCache({ transactions: res.data })
+      return res.data
+    })
+
+    const results = await Promise.allSettled([pHealth, pSummary, pCustomers, pTransactions])
+    if (controller.signal.aborted) return
+
+    const failedCount = results.filter((r) => r.status === 'rejected').length
+    if (failedCount === results.length) {
+      setBackendError('Unable to reach backend API. Showing last cached data if available.')
+    } else if (failedCount > 0 && results[1].status === 'rejected') {
+      setBackendError('Dashboard summary refresh timed out. Other sections remain active.')
     }
   }, [])
 
   useEffect(() => {
     fetchAll()
+    return () => {
+      fetchControllerRef.current?.abort()
+    }
   }, [fetchAll])
 
   const openNewEntry = (type = 'credit', custId = '') => {

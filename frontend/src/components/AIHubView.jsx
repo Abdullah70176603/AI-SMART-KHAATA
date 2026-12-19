@@ -76,7 +76,15 @@ export default function AIHubView({ customers, health, onRefresh }) {
   const userStoppedRef = useRef(true)
   const recordingActiveRef = useRef(false)
   const preferredMimeRef = useRef(null)
-  const openAiSttCooldownUntilRef = useRef(0)
+  const openAiSttCooldownUntilRef = useRef(
+    (() => {
+      try {
+        return Number(sessionStorage.getItem('aj_openai_stt_cooldown_until') || 0)
+      } catch {
+        return 0
+      }
+    })(),
+  )
   const timerRef = useRef(null)
   const chunksRef = useRef([])
   const inFlightVoiceRef = useRef(false)
@@ -218,10 +226,12 @@ export default function AIHubView({ customers, health, onRefresh }) {
     setAiSuccess('')
     setSttNotice('')
     setVoiceBusy(true)
-    const skipOpenAi = Date.now() < openAiSttCooldownUntilRef.current
+    const noServerSttConfigured =
+      health !== null && !health.openai_configured && !health.groq_configured
+    const skipOpenAi = noServerSttConfigured || Date.now() < openAiSttCooldownUntilRef.current
     setProcessingStage(
       skipOpenAi
-        ? 'OpenAI STT quota exhausted — parsing Browser Speech transcript...'
+        ? 'Parsing Browser Speech transcript...'
         : 'Uploading & transcribing speech...',
     )
     try {
@@ -232,17 +242,24 @@ export default function AIHubView({ customers, health, onRefresh }) {
         browserTranscript: cleanBrowserText,
         skipOpenAiStt: skipOpenAi,
         onQuotaExhausted: () => {
-          openAiSttCooldownUntilRef.current = Date.now() + 60000
+          const until = Date.now() + 300000
+          openAiSttCooldownUntilRef.current = until
+          try {
+            sessionStorage.setItem('aj_openai_stt_cooldown_until', String(until))
+          } catch {
+            // Ignore
+          }
         },
         uploadStt: async (fileBlob, fname, lang) => {
+          const sttTimeoutMs = cleanBrowserText ? 6000 : 22000
           const controller = new AbortController()
-          const abortTid = setTimeout(() => controller.abort(), 22000)
+          const abortTid = setTimeout(() => controller.abort(), sttTimeoutMs)
           try {
             const fd = new FormData()
             fd.append('file', fileBlob, fname)
             fd.append('output_language', lang)
             const res = await api.post('/api/ai/transcribe-voice', fd, {
-              timeout: 22000,
+              timeout: sttTimeoutMs,
               signal: controller.signal,
             })
             return res.data
@@ -788,7 +805,7 @@ export default function AIHubView({ customers, health, onRefresh }) {
             Voice, Receipt Vision &amp; Urdu/English Text Entry — Always verified by owner before saving.
           </p>
         </div>
-        {!health?.openai_configured && (
+        {health && !health.openai_configured && !health.groq_configured && (
           <div
             className="rounded-full border px-4 py-1.5 text-xs flex items-center gap-2"
             style={{

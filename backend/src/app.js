@@ -30,6 +30,8 @@ export function createRequestHandler(db) {
         currency: 'PKR (Rs.)',
         database_configured: Boolean(s.DATABASE_URL),
         openai_configured: s.openai_configured,
+        groq_configured: s.groq_configured,
+        stt_provider: s.stt_provider,
       },
     }
   })

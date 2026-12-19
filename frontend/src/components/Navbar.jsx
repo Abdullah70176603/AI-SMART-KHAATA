@@ -100,7 +100,11 @@ export default function Navbar({
           <div className="font-bold text-[var(--text-main)]">System Connections</div>
           <div className="flex items-center justify-between text-[var(--text-secondary)]">
             <span>OpenAI AI/STT</span>
-            {health?.openai_configured ? (
+            {!health ? (
+              <span className="inline-flex items-center gap-1 font-semibold text-[var(--text-secondary)]">
+                Checking...
+              </span>
+            ) : health.openai_configured || health.groq_configured ? (
               <span className="inline-flex items-center gap-1 font-semibold text-[var(--success-text)]">
                 <CheckCircle2 className="w-3.5 h-3.5" /> Active
               </span>
