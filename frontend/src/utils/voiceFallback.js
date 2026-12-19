@@ -129,25 +129,21 @@ export async function processVoiceWithFallback({
   voiceLanguage = 'roman_urdu',
   browserTranscript = '',
   skipOpenAiStt = false,
+  preferBrowserTranscript = true,
   onQuotaExhausted,
   uploadStt,
   parseText,
 }) {
   const fallbackText = String(browserTranscript || '').trim()
+  const useBrowserImmediately =
+    Boolean(fallbackText) && (skipOpenAiStt || preferBrowserTranscript)
 
-  if (skipOpenAiStt) {
-    if (!fallbackText) {
-      const e = new Error(
-        'OpenAI STT quota is exhausted (HTTP 429) and browser speech recognition did not capture speech. Use Chrome/Edge mic or type your command in the box.',
-      )
-      e.noTranscript = true
-      throw e
-    }
+  if (useBrowserImmediately) {
     try {
       const parsed = await parseText(fallbackText, voiceLanguage)
       const finalTranscript = parsed.formatted_transcript || fallbackText
       return {
-        source: 'browser_speech_fallback',
+        source: 'browser_speech_immediate',
         transcript: finalTranscript,
         sttLatencyMs: null,
         draft: {
@@ -155,12 +151,24 @@ export async function processVoiceWithFallback({
           transcript: finalTranscript,
           output_language: voiceLanguage,
         },
-        fallbackNote: 'OpenAI STT quota exhausted (HTTP 429) — recognized via Browser Speech Recognition.',
+        fallbackNote: skipOpenAiStt
+          ? 'OpenAI STT unavailable (HTTP 429) — using instant Browser Speech transcript.'
+          : 'Instant Browser Speech transcript parsed directly (zero STT upload delay).',
       }
     } catch (parseErr) {
       parseErr.capturedTranscript = fallbackText
+      parseErr.stage = 'parsing'
       throw parseErr
     }
+  }
+
+  if (skipOpenAiStt) {
+    const e = new Error(
+      'OpenAI STT quota is exhausted (HTTP 429) and browser speech recognition did not capture speech. Use Chrome/Edge mic or type your command in the box.',
+    )
+    e.noTranscript = true
+    e.stage = 'transcription'
+    throw e
   }
 
   try {
@@ -176,19 +184,30 @@ export async function processVoiceWithFallback({
       }
     }
     if (transcript) {
-      const parsed = await parseText(transcript, voiceLanguage)
-      return {
-        source: 'openai_stt',
-        transcript: parsed.formatted_transcript || transcript,
-        sttLatencyMs: stt_latency_ms || null,
-        draft: parsed,
-        fallbackNote: '',
+      try {
+        const parsed = await parseText(transcript, voiceLanguage)
+        return {
+          source: 'openai_stt',
+          transcript: parsed.formatted_transcript || transcript,
+          sttLatencyMs: stt_latency_ms || null,
+          draft: parsed,
+          fallbackNote: '',
+        }
+      } catch (parseErr) {
+        parseErr.capturedTranscript = transcript
+        parseErr.stage = 'parsing'
+        throw parseErr
       }
     }
-    throw new Error('Speech was unclear or silent. Please try speaking again.')
+    const emptyErr = new Error('Speech was unclear or silent. Please try speaking again.')
+    emptyErr.stage = 'transcription'
+    throw emptyErr
   } catch (err) {
+    if (err?.stage === 'parsing') throw err
+
     if (!shouldFallbackToBrowserSpeech(err)) {
       if (fallbackText) err.capturedTranscript = fallbackText
+      err.stage = 'transcription'
       throw err
     }
 
@@ -205,6 +224,7 @@ export async function processVoiceWithFallback({
         `${detail} Browser speech recognition did not capture speech (use Chrome/Edge mic or type your command in the box).`,
       )
       e.noTranscript = true
+      e.stage = 'transcription'
       throw e
     }
 
@@ -224,6 +244,7 @@ export async function processVoiceWithFallback({
       }
     } catch (parseErr) {
       parseErr.capturedTranscript = fallbackText
+      parseErr.stage = 'parsing'
       throw parseErr
     }
   }

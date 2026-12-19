@@ -218,7 +218,7 @@ export default function AIHubView({ customers, health, onRefresh }) {
     if ((!blob || blob.size < 100) && !cleanBrowserText) {
       setProcessingStage('')
       setVoiceBusy(false)
-      setAiError('Recording was empty or too short. Please press Record Voice, speak clearly, and then press Stop.')
+      setAiError('Recording error: Audio was empty or too short. Press Record Voice, speak clearly, then press Stop.')
       return
     }
     inFlightVoiceRef.current = true
@@ -229,9 +229,11 @@ export default function AIHubView({ customers, health, onRefresh }) {
     const noServerSttConfigured =
       health !== null && !health.openai_configured && !health.groq_configured
     const skipOpenAi = noServerSttConfigured || Date.now() < openAiSttCooldownUntilRef.current
+    const hasValidBrowserTranscript = cleanBrowserText.length >= 2
+    const preferBrowserImmediate = hasValidBrowserTranscript && !health?.groq_configured
     setProcessingStage(
-      skipOpenAi
-        ? 'Parsing Browser Speech transcript...'
+      preferBrowserImmediate || skipOpenAi
+        ? 'Parsing captured speech transcript...'
         : 'Uploading & transcribing speech...',
     )
     try {
@@ -241,6 +243,7 @@ export default function AIHubView({ customers, health, onRefresh }) {
         voiceLanguage,
         browserTranscript: cleanBrowserText,
         skipOpenAiStt: skipOpenAi,
+        preferBrowserTranscript: preferBrowserImmediate,
         onQuotaExhausted: () => {
           const until = Date.now() + 300000
           openAiSttCooldownUntilRef.current = until
@@ -251,7 +254,7 @@ export default function AIHubView({ customers, health, onRefresh }) {
           }
         },
         uploadStt: async (fileBlob, fname, lang) => {
-          const sttTimeoutMs = cleanBrowserText ? 6000 : 22000
+          const sttTimeoutMs = hasValidBrowserTranscript ? 6000 : 18000
           const controller = new AbortController()
           const abortTid = setTimeout(() => controller.abort(), sttTimeoutMs)
           try {
@@ -270,12 +273,12 @@ export default function AIHubView({ customers, health, onRefresh }) {
         parseText: async (textCmd, lang) => {
           setProcessingStage('Parsing command & checking database...')
           const controller = new AbortController()
-          const abortTid = setTimeout(() => controller.abort(), 15000)
+          const abortTid = setTimeout(() => controller.abort(), 12000)
           try {
             const res = await api.post(
               '/api/ai/parse-text',
               { command: textCmd, output_language: lang, source: 'voice' },
-              { timeout: 15000, signal: controller.signal },
+              { timeout: 12000, signal: controller.signal },
             )
             return res.data
           } finally {
@@ -297,12 +300,12 @@ export default function AIHubView({ customers, health, onRefresh }) {
       if (preserved) {
         setRecognizedText(preserved)
       }
-      const isTimeout = err?.code === 'ECONNABORTED' || String(err?.message || '').toLowerCase().includes('timeout')
-      setAiError(
-        isTimeout
-          ? 'Speech request timed out. Please try again with a shorter recording or type your command.'
-          : formatApiError(err),
-      )
+      const rawMsg = formatApiError(err)
+      const stagePrefix =
+        err?.stage === 'parsing'
+          ? 'Parsing failed: '
+          : 'Transcription failed: '
+      setAiError(`${stagePrefix}${rawMsg}`)
     } finally {
       setProcessingStage('')
       inFlightVoiceRef.current = false
@@ -490,7 +493,7 @@ export default function AIHubView({ customers, health, onRefresh }) {
     if (!mediaStarted && !hasSpeechRec) {
       userStoppedRef.current = true
       recordingActiveRef.current = false
-      setAiError('Microphone access unavailable. You can upload an audio file or use AI text entry.')
+      setAiError('Recording error: Microphone access unavailable. Allow mic permission in Chrome/Edge or use AI text entry.')
       return
     }
 
@@ -721,23 +724,30 @@ export default function AIHubView({ customers, health, onRefresh }) {
     setSavingDraft(true)
     try {
       const pendingToken = draft?.pending_session_token
-      const txRes = await api.post(
-        '/api/transactions',
-        {
-          customer_id: Number(draftCustomerId),
-          tx_type: draftType,
-          amount: amtNum,
-          description: draftDesc || `AI ${draft.source} entry`,
-          entry_source: draft.source,
-          confirmation_status: 'confirmed',
-          idempotency_key: draft?.idempotency_key || undefined,
-        },
-        { timeout: 20000 },
-      )
+      const controller = new AbortController()
+      const abortTid = setTimeout(() => controller.abort(), 12000)
+      let txRes
+      try {
+        txRes = await api.post(
+          '/api/transactions',
+          {
+            customer_id: Number(draftCustomerId),
+            tx_type: draftType,
+            amount: amtNum,
+            description: draftDesc || `AI ${draft.source} entry`,
+            entry_source: draft.source,
+            confirmation_status: 'confirmed',
+            idempotency_key: draft?.idempotency_key || undefined,
+          },
+          { timeout: 12000, signal: controller.signal },
+        )
+      } finally {
+        clearTimeout(abortTid)
+      }
       const saved = txRes.data
       if (pendingToken) {
         try {
-          await api.post(`/api/ai/voice-pending/${pendingToken}/mark-completed`)
+          await api.post(`/api/ai/voice-pending/${pendingToken}/mark-completed`, {}, { timeout: 6000 })
         } catch {
           // Ignore
         }
@@ -756,7 +766,7 @@ export default function AIHubView({ customers, health, onRefresh }) {
       )
       await onRefresh()
     } catch (err) {
-      setAiError(formatApiError(err))
+      setAiError(`Saving failed: ${formatApiError(err)} Transaction was NOT saved.`)
     } finally {
       setSavingDraft(false)
     }

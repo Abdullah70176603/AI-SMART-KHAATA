@@ -1276,6 +1276,7 @@ test('Complete voice-to-database pipeline: OpenAI 429 fallback to Browser Speech
       audioBlob: new Blob([Buffer.alloc(300, 1)], { type: 'audio/webm' }),
       voiceLanguage: 'roman_urdu',
       browserTranscript: 'Shahmeer ke account mein 500 rupay udhaar add karo',
+      preferBrowserTranscript: false,
       uploadStt,
       parseText,
     })
@@ -1341,6 +1342,7 @@ test('Complete voice-to-database pipeline: OpenAI 429 fallback to Browser Speech
       audioBlob: new Blob([Buffer.alloc(300, 1)], { type: 'audio/webm' }),
       voiceLanguage: 'english',
       browserTranscript: 'Aqib paid 700 rupees',
+      preferBrowserTranscript: false,
       uploadStt,
       parseText,
     })
@@ -1515,6 +1517,7 @@ test('SpeechRecognition accumulator preserves long multi-session speech, short c
     audioBlob: new Blob([Buffer.alloc(300, 1)], { type: 'audio/webm' }),
     voiceLanguage: 'roman_urdu',
     browserTranscript: 'Shahmeer ka 500 rupay udhaar add karo.',
+    preferBrowserTranscript: false,
     onQuotaExhausted: () => {
       quotaFlagged = true
     },
@@ -1534,6 +1537,26 @@ test('SpeechRecognition accumulator preserves long multi-session speech, short c
   assert.equal(sttCalls, 1)
   assert.equal(first.source, 'browser_speech_fallback')
   assert.equal(first.draft.amount, 500)
+
+  // Immediate Browser Speech mode (default preferBrowserTranscript: true) never waits on STT upload
+  const immediate = await processVoiceWithFallback({
+    audioBlob: new Blob([Buffer.alloc(300, 1)], { type: 'audio/webm' }),
+    voiceLanguage: 'roman_urdu',
+    browserTranscript: 'Shahmeer ka 500 rupay udhaar add karo.',
+    uploadStt: async () => {
+      sttCalls += 1
+      throw new Error('Should not upload when valid browser transcript already exists')
+    },
+    parseText: async (cmd) => ({
+      intent: 'transaction_draft',
+      tx_type: 'credit',
+      amount: 500,
+      formatted_transcript: cmd,
+    }),
+  })
+  assert.equal(sttCalls, 1)
+  assert.equal(immediate.source, 'browser_speech_immediate')
+  assert.equal(immediate.draft.amount, 500)
 
   // Subsequent command during cooldown skips dead 429 STT completely
   const second = await processVoiceWithFallback({
