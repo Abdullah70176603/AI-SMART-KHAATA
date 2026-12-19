@@ -678,20 +678,23 @@ export default function AIHubView({ customers, health, onRefresh }) {
   const completeNewVoiceCustomer = async (e) => {
     e.preventDefault()
     if (!pendingVoiceSession?.pending_session_token || savingDraft) return
-    if (!newVoicePhone.trim()) {
-      setAiError('Please enter mobile number.')
+    const phoneTrimmed = newVoicePhone.trim()
+    if (!phoneTrimmed) {
+      setAiError('Please enter a valid Pakistani mobile number (e.g., 03421583860).')
       return
     }
     setAiError('')
     setSavingDraft(true)
     setProcessingStage('Saving new customer & resuming voice transaction...')
+    const controller = new AbortController()
+    const abortTid = setTimeout(() => controller.abort(), 12000)
     try {
       const res = await api.post(
         `/api/ai/voice-pending/${pendingVoiceSession.pending_session_token}/complete-customer`,
-        { phone_number: newVoicePhone.trim() },
+        { phone_number: phoneTrimmed },
+        { timeout: 12000, signal: controller.signal },
       )
       const data = res.data
-      await onRefresh()
       setPendingVoiceSession(null)
       setNewVoicePhone('')
       setDraft({
@@ -699,7 +702,7 @@ export default function AIHubView({ customers, health, onRefresh }) {
         matched_customer: data.customer,
         customer_name_detected: data.customer.full_name,
         customer_phone_display: data.customer.phone_number,
-        tx_type: data.tx_type,
+        tx_type: data.tx_type || 'credit',
         amount: data.amount,
         description: data.description,
         pending_session_token: data.pending_session_token,
@@ -709,9 +712,11 @@ export default function AIHubView({ customers, health, onRefresh }) {
       setDraftType(data.tx_type || 'credit')
       setDraftAmount(data.amount != null ? String(data.amount) : '')
       setDraftDesc(data.description || '')
+      void onRefresh().catch(() => {})
     } catch (err) {
       setAiError(formatApiError(err))
     } finally {
+      clearTimeout(abortTid)
       setProcessingStage('')
       setSavingDraft(false)
     }
@@ -1273,12 +1278,7 @@ export default function AIHubView({ customers, health, onRefresh }) {
                   Cancel
                 </button>
                 <button
-                  disabled={
-                    savingDraft ||
-                    !draftCustomerId ||
-                    !['credit', 'payment'].includes(draftType) ||
-                    !(Number(draftAmount) > 0)
-                  }
+                  disabled={savingDraft || !newVoicePhone.trim()}
                   type="submit"
                   className="btn-primary px-5 py-2 rounded-full flex items-center gap-1.5 disabled:opacity-50"
                 >

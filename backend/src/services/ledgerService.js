@@ -24,10 +24,12 @@ export function normalizePakistaniPhone(rawPhone) {
   if (c.startsWith('00')) c = '+' + c.slice(2)
   if (c.startsWith('03') && c.length === 11) return '+92' + c.slice(1)
   if (c.startsWith('3') && c.length === 10) return '+92' + c
-  if (c.startsWith('92') && c.length >= 11) return '+' + c
-  if (c.startsWith('+') && c.length >= 9 && c.length <= 16) return c
-  if (c.length >= 10 && /^\d+$/.test(c)) return '+' + c
-  throw new HttpError(400, `Invalid phone number format: ${rawPhone}`)
+  if (c.startsWith('923') && c.length === 12) return '+' + c
+  if (c.startsWith('+923') && c.length === 13) return c
+  throw new HttpError(
+    400,
+    `Invalid Pakistani mobile number "${rawPhone}". Use 03XXXXXXXXX, 923XXXXXXXXX, or +923XXXXXXXXX.`,
+  )
 }
 
 export async function logAudit(db, entityType, entityId, action, details = {}, actor = 'shopkeeper') {

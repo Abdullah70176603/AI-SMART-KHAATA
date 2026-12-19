@@ -2029,3 +2029,105 @@ test('UltraMsg WhatsApp integration: phone normalization, missing config, API fa
     process.env.ULTRAMSG_ENABLED = prevEn ?? ''
   }
 })
+
+test('New customer voice flow: "Abdullah Hasan ke 500 add karo Udhar mein" -> 03421583860 -> restore credit draft -> owner confirm', async () => {
+  const prevOpenAI = process.env.OPENAI_API_KEY
+  process.env.OPENAI_API_KEY = ''
+  const srv = await startTestServer()
+
+  try {
+    // 1. Parse voice command for new customer Abdullah Hasan
+    const parsed = await (
+      await fetch(`${srv.baseUrl}/api/ai/parse-text`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          command: 'Abdullah Hasan ke 500 add karo Udhar mein',
+          output_language: 'roman_urdu',
+          source: 'voice',
+        }),
+      })
+    ).json()
+
+    assert.equal(parsed.intent, 'transaction_draft')
+    assert.equal(parsed.tx_type, 'credit')
+    assert.equal(parsed.amount, 500)
+    assert.equal(parsed.customer_name_detected, 'Abdullah Hasan')
+    assert.equal(parsed.matched_customer, null)
+    assert.equal(parsed.new_customer_required, true)
+    assert.ok(parsed.pending_session_token)
+    const token = parsed.pending_session_token
+
+    // 2. Invalid mobile numbers return clear 422/400
+    const shortRes = await fetch(`${srv.baseUrl}/api/ai/voice-pending/${token}/complete-customer`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone_number: '12345' }),
+    })
+    assert.equal(shortRes.status, 422)
+
+    const badRes = await fetch(`${srv.baseUrl}/api/ai/voice-pending/${token}/complete-customer`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone_number: '0300123' }),
+    })
+    assert.equal(badRes.status, 400)
+
+    // 3. Duplicate existing mobile number (Shahmeer's 03036584161) returns 409
+    const dupPhoneRes = await fetch(`${srv.baseUrl}/api/ai/voice-pending/${token}/complete-customer`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone_number: '03036584161' }),
+    })
+    assert.equal(dupPhoneRes.status, 409)
+
+    // 4. Valid 03421583860 creates Abdullah Hasan (+923421583860) and restores Rs. 500 credit draft WITHOUT saving tx yet
+    const txCountBefore = (await (await fetch(`${srv.baseUrl}/api/transactions`)).json()).length
+    const okRes = await fetch(`${srv.baseUrl}/api/ai/voice-pending/${token}/complete-customer`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone_number: '03421583860' }),
+    })
+    assert.equal(okRes.status, 200)
+    const resumed = await okRes.json()
+    assert.equal(resumed.customer.full_name, 'Abdullah Hasan')
+    assert.equal(resumed.customer.phone_number, '+923421583860')
+    assert.equal(resumed.customer.current_balance, 0)
+    assert.equal(resumed.tx_type, 'credit')
+    assert.equal(resumed.amount, 500)
+
+    // No transaction written before owner clicks Approve & Save
+    const txCountDuringPreview = (await (await fetch(`${srv.baseUrl}/api/transactions`)).json()).length
+    assert.equal(txCountDuringPreview, txCountBefore)
+
+    // 5. Retry / double-click returns same customer idempotently without duplicate creation
+    const retryRes = await fetch(`${srv.baseUrl}/api/ai/voice-pending/${token}/complete-customer`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone_number: '03421583860' }),
+    })
+    assert.equal(retryRes.status, 200)
+    assert.equal((await retryRes.json()).customer.id, resumed.customer.id)
+
+    // 6. Owner clicks Approve & Save -> saves Rs. 500 credit once
+    const saveRes = await fetch(`${srv.baseUrl}/api/transactions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        customer_id: resumed.customer.id,
+        tx_type: resumed.tx_type,
+        amount: resumed.amount,
+        description: resumed.description,
+        entry_source: 'voice',
+        confirmation_status: 'confirmed',
+        idempotency_key: `voice-${token}`,
+        send_whatsapp: false,
+      }),
+    })
+    assert.equal(saveRes.status, 201)
+    assert.equal((await saveRes.json()).updated_balance, 500)
+  } finally {
+    process.env.OPENAI_API_KEY = prevOpenAI ?? ''
+    await srv.close()
+  }
+})
