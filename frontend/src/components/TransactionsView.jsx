@@ -1,5 +1,5 @@
 import React, { useState } from 'react'
-import { RotateCcw, Check, XCircle, Plus, CheckCircle2, Clock } from 'lucide-react'
+import { RotateCcw, Check, XCircle, Plus, CheckCircle2, Clock, Trash2 } from 'lucide-react'
 import api, { formatApiError } from '../api/client'
 import { formatPKR } from '../utils/format'
 import { TxTypeBadge } from './DashboardView'
@@ -50,6 +50,18 @@ export default function TransactionsView({
       await onRefresh()
     } catch (err) {
       setErrMsg(formatApiError(err))
+    }
+  }
+
+  const handleDeleteTx = async (tx) => {
+    if (!window.confirm(`Delete khata entry #${tx.id} (${tx.customer_name}, ${formatPKR(tx.amount)}) permanently?`)) {
+      return
+    }
+    try {
+      await api.delete(`/api/transactions/${tx.id}`)
+      await onRefresh()
+    } catch (err) {
+      alert(formatApiError(err))
     }
   }
 
@@ -225,6 +237,19 @@ export default function TransactionsView({
                         Reversed (#{tx.reversed_by_tx_id})
                       </span>
                     )}
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteTx(tx)}
+                      title="Delete khata entry"
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-semibold border"
+                      style={{
+                        backgroundColor: 'var(--danger-bg)',
+                        borderColor: 'var(--danger-border)',
+                        color: 'var(--danger-text)',
+                      }}
+                    >
+                      <Trash2 className="w-3 h-3" /> Delete
+                    </button>
                   </td>
                 </tr>
               )

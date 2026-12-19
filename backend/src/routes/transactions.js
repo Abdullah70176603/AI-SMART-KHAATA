@@ -3,6 +3,7 @@ import { HttpError } from '../http/router.js'
 import {
   computeCustomerTotals,
   confirmPendingTransaction,
+  deleteTransaction,
   recordTransaction,
   rejectPendingTransaction,
   reverseTransaction,
@@ -131,5 +132,11 @@ export function registerTransactionRoutes(router, db) {
     const body = await parseJsonBody(req)
     const tx = await reverseTransaction(db, txId, body)
     return { status: 201, body: await serializeTransaction(db, tx) }
+  })
+
+  router.delete('/api/transactions/:tx_id', async (_req, ctx) => {
+    const txId = Number(ctx.params.tx_id)
+    if (!Number.isInteger(txId) || txId <= 0) throw new HttpError(422, 'Invalid tx_id.')
+    return { status: 200, body: await deleteTransaction(db, txId) }
   })
 }

@@ -10,6 +10,7 @@ import {
   History,
   Bell,
   BellOff,
+  Trash2,
 } from 'lucide-react'
 import api, { formatApiError } from '../api/client'
 import { formatPKR, formatDatePK } from '../utils/format'
@@ -380,22 +381,56 @@ export default function CustomersView({
                   - Payment
                 </button>
               </div>
-              <button
-                type="button"
-                onClick={async () => {
-                  setError('')
-                  setSuccessMsg('')
-                  try {
-                    const r = await api.post(`/api/whatsapp/send-customer/${selectedCustomer.id}`, {})
-                    setSuccessMsg(`WhatsApp balance reminder submitted to ${r.data.to}.`)
-                  } catch (err) {
-                    setError(formatApiError(err))
-                  }
-                }}
-                className="btn-secondary w-full rounded-full py-1.5 text-xs"
-              >
-                Send WhatsApp Balance Notice
-              </button>
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={async () => {
+                    setError('')
+                    setSuccessMsg('')
+                    try {
+                      const r = await api.post(`/api/whatsapp/send-customer/${selectedCustomer.id}`, {})
+                      setSuccessMsg(`WhatsApp balance reminder submitted to ${r.data.to}.`)
+                    } catch (err) {
+                      setError(formatApiError(err))
+                    }
+                  }}
+                  className="btn-secondary flex-1 rounded-full py-1.5 text-xs"
+                >
+                  Send WhatsApp Balance Notice
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    if (
+                      !window.confirm(
+                        `Delete customer "${selectedCustomer.full_name}" and all their khata/transactions permanently?`,
+                      )
+                    ) {
+                      return
+                    }
+                    setError('')
+                    setSuccessMsg('')
+                    try {
+                      await api.delete(`/api/customers/${selectedCustomer.id}`)
+                      setSuccessMsg(`Deleted customer "${selectedCustomer.full_name}".`)
+                      onSelectCustomer(null)
+                      setHistory([])
+                      await onRefresh()
+                    } catch (err) {
+                      setError(formatApiError(err))
+                    }
+                  }}
+                  className="inline-flex items-center justify-center gap-1 rounded-full px-3 py-1.5 text-xs font-semibold border transition"
+                  style={{
+                    backgroundColor: 'var(--danger-bg)',
+                    borderColor: 'var(--danger-border)',
+                    color: 'var(--danger-text)',
+                  }}
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Delete</span>
+                </button>
+              </div>
 
               <div>
                 <div className="flex items-center gap-1.5 text-xs font-bold text-[var(--text-main)] mb-2">
@@ -422,19 +457,48 @@ export default function CustomersView({
                               {tx.description}
                             </p>
                           </div>
-                          <div className="text-right">
-                            <span
-                              className="font-bold"
+                          <div className="text-right flex items-center gap-2">
+                            <div>
+                              <span
+                                className="font-bold"
+                                style={{
+                                  color: isPay ? 'var(--payment-text)' : 'var(--credit-text)',
+                                }}
+                              >
+                                {isPay ? '- ' : '+ '}
+                                {formatPKR(tx.amount)}
+                              </span>
+                              <span className="block text-[10px] text-[var(--text-secondary)]">
+                                {tx.confirmation_status}
+                              </span>
+                            </div>
+                            <button
+                              type="button"
+                              title="Delete khata entry"
+                              onClick={async () => {
+                                if (!window.confirm(`Delete khata entry #${tx.id} (${formatPKR(tx.amount)}) permanently?`)) {
+                                  return
+                                }
+                                setError('')
+                                setSuccessMsg('')
+                                try {
+                                  await api.delete(`/api/transactions/${tx.id}`)
+                                  setSuccessMsg(`Deleted khata entry #${tx.id}.`)
+                                  await onRefresh()
+                                  await loadCustomerDetails(selectedCustomer)
+                                } catch (err) {
+                                  setError(formatApiError(err))
+                                }
+                              }}
+                              className="p-1.5 rounded-lg border hover:opacity-80"
                               style={{
-                                color: isPay ? 'var(--payment-text)' : 'var(--credit-text)',
+                                backgroundColor: 'var(--danger-bg)',
+                                borderColor: 'var(--danger-border)',
+                                color: 'var(--danger-text)',
                               }}
                             >
-                              {isPay ? '- ' : '+ '}
-                              {formatPKR(tx.amount)}
-                            </span>
-                            <span className="block text-[10px] text-[var(--text-secondary)]">
-                              {tx.confirmation_status}
-                            </span>
+                              <Trash2 className="w-3 h-3" />
+                            </button>
                           </div>
                         </div>
                       )

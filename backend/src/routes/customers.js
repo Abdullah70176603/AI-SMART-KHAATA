@@ -3,6 +3,7 @@ import { HttpError } from '../http/router.js'
 import {
   calculateTotalsFromRows,
   createCustomer,
+  deleteCustomer,
   serializeCustomer,
   serializeCustomerFromTotals,
   serializeTransaction,
@@ -75,6 +76,14 @@ export function registerCustomerRoutes(router, db) {
     const body = await parseJsonBody(req)
     const customer = await updateCustomer(db, customerId, body)
     return { status: 200, body: await serializeCustomer(db, customer) }
+  })
+
+  router.delete('/api/customers/:customer_id', async (_req, ctx) => {
+    const customerId = Number(ctx.params.customer_id)
+    if (!Number.isInteger(customerId) || customerId <= 0) {
+      throw new HttpError(422, 'Invalid customer_id.')
+    }
+    return { status: 200, body: await deleteCustomer(db, customerId) }
   })
 
   router.get('/api/customers/:customer_id/transactions', async (_req, ctx) => {

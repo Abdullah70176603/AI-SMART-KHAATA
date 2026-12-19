@@ -72,9 +72,11 @@ export default function Navbar({
         <div className="space-y-6">
           {/* Brand */}
           <div className="flex items-center gap-3 px-2">
-            <div className="h-10 w-10 rounded-xl bg-[var(--accent-primary)] text-[var(--accent-contrast)] flex items-center justify-center font-extrabold text-sm shadow-sm">
-              AJ
-            </div>
+            <img
+              src="/logo.png"
+              alt="AL JANNAT STORE"
+              className="h-10 w-10 rounded-full object-cover shadow-sm shrink-0"
+            />
             <div>
               <div className="text-sm font-extrabold tracking-tight text-[var(--text-main)]">
                 AL JANNAT STORE

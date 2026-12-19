@@ -457,6 +457,61 @@ export async function reverseTransaction(db, txId, rawBody) {
   return tx
 }
 
+export async function deleteCustomer(db, customerId) {
+  return db.withTransaction(async (txDb) => {
+    const custRes = await txDb.query(`SELECT * FROM customers WHERE id = $1`, [customerId])
+    const customer = custRes.rows[0]
+    if (!customer) throw new HttpError(404, 'Customer not found.')
+
+    await txDb.query(`UPDATE pending_voice_sessions SET created_customer_id = NULL WHERE created_customer_id = $1`, [customerId])
+    await txDb.query(`DELETE FROM message_logs WHERE customer_id = $1`, [customerId])
+    const payDel = await txDb.query(`DELETE FROM payments WHERE customer_id = $1`, [customerId])
+    await txDb.query(`UPDATE transactions SET reference_tx_id = NULL WHERE customer_id = $1`, [customerId])
+    const txDel = await txDb.query(`DELETE FROM transactions WHERE customer_id = $1`, [customerId])
+    await txDb.query(`DELETE FROM customers WHERE id = $1`, [customerId])
+
+    await logAudit(txDb, 'customer', customerId, 'customer_deleted', {
+      full_name: customer.full_name,
+      phone_number: customer.phone_number,
+      deleted_transactions: txDel.rowCount || 0,
+      deleted_payments: payDel.rowCount || 0,
+    })
+
+    return {
+      deleted: true,
+      customer_id: Number(customerId),
+      full_name: customer.full_name,
+      deleted_transactions: txDel.rowCount || 0,
+    }
+  })
+}
+
+export async function deleteTransaction(db, txId) {
+  return db.withTransaction(async (txDb) => {
+    const res = await txDb.query(`SELECT * FROM transactions WHERE id = $1`, [txId])
+    const tx = res.rows[0]
+    if (!tx) throw new HttpError(404, 'Transaction not found.')
+
+    await txDb.query(`UPDATE transactions SET reference_tx_id = NULL WHERE reference_tx_id = $1`, [txId])
+    await txDb.query(`DELETE FROM message_logs WHERE transaction_id = $1`, [txId])
+    await txDb.query(`DELETE FROM payments WHERE transaction_id = $1`, [txId])
+    await txDb.query(`DELETE FROM transactions WHERE id = $1`, [txId])
+
+    await logAudit(txDb, 'transaction', txId, 'transaction_deleted', {
+      customer_id: Number(tx.customer_id),
+      tx_type: tx.tx_type,
+      amount: String(tx.amount),
+      description: tx.description,
+    })
+
+    return {
+      deleted: true,
+      transaction_id: Number(txId),
+      customer_id: Number(tx.customer_id),
+    }
+  })
+}
+
 function addDaysIso(isoDate, deltaDays) {
   const d = new Date(`${isoDate}T00:00:00Z`)
   d.setUTCDate(d.getUTCDate() + deltaDays)

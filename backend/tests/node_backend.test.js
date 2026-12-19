@@ -208,6 +208,59 @@ function createInMemoryDb() {
       }
       return { rows: [cloneRow(cust)] }
     }
+    if (q === 'DELETE FROM customers WHERE id = $1') {
+      const before = tables.customers.length
+      tables.customers = tables.customers.filter((c) => c.id !== Number(params[0]))
+      return { rowCount: before - tables.customers.length, rows: [] }
+    }
+    if (q === 'UPDATE pending_voice_sessions SET created_customer_id = NULL WHERE created_customer_id = $1') {
+      for (const s of tables.pending_voice_sessions) {
+        if (s.created_customer_id === Number(params[0])) s.created_customer_id = null
+      }
+      return { rowCount: 0, rows: [] }
+    }
+    if (q === 'DELETE FROM message_logs WHERE customer_id = $1') {
+      const before = tables.message_logs.length
+      tables.message_logs = tables.message_logs.filter((m) => m.customer_id !== Number(params[0]))
+      return { rowCount: before - tables.message_logs.length, rows: [] }
+    }
+    if (q === 'DELETE FROM message_logs WHERE transaction_id = $1') {
+      const before = tables.message_logs.length
+      tables.message_logs = tables.message_logs.filter((m) => m.transaction_id !== Number(params[0]))
+      return { rowCount: before - tables.message_logs.length, rows: [] }
+    }
+    if (q === 'DELETE FROM payments WHERE customer_id = $1') {
+      const before = tables.payments.length
+      tables.payments = tables.payments.filter((p) => p.customer_id !== Number(params[0]))
+      return { rowCount: before - tables.payments.length, rows: [] }
+    }
+    if (q === 'DELETE FROM payments WHERE transaction_id = $1') {
+      const before = tables.payments.length
+      tables.payments = tables.payments.filter((p) => p.transaction_id !== Number(params[0]))
+      return { rowCount: before - tables.payments.length, rows: [] }
+    }
+    if (q === 'UPDATE transactions SET reference_tx_id = NULL WHERE customer_id = $1') {
+      for (const t of tables.transactions) {
+        if (t.customer_id === Number(params[0])) t.reference_tx_id = null
+      }
+      return { rowCount: 0, rows: [] }
+    }
+    if (q === 'UPDATE transactions SET reference_tx_id = NULL WHERE reference_tx_id = $1') {
+      for (const t of tables.transactions) {
+        if (t.reference_tx_id === Number(params[0])) t.reference_tx_id = null
+      }
+      return { rowCount: 0, rows: [] }
+    }
+    if (q === 'DELETE FROM transactions WHERE customer_id = $1') {
+      const before = tables.transactions.length
+      tables.transactions = tables.transactions.filter((t) => t.customer_id !== Number(params[0]))
+      return { rowCount: before - tables.transactions.length, rows: [] }
+    }
+    if (q === 'DELETE FROM transactions WHERE id = $1') {
+      const before = tables.transactions.length
+      tables.transactions = tables.transactions.filter((t) => t.id !== Number(params[0]))
+      return { rowCount: before - tables.transactions.length, rows: [] }
+    }
 
     // transactions
     if (q.startsWith('SELECT id, tx_type, amount, reference_tx_id FROM transactions WHERE customer_id = $1')) {
@@ -2128,6 +2181,70 @@ test('New customer voice flow: "Abdullah Hasan ke 500 add karo Udhar mein" -> 03
     assert.equal((await saveRes.json()).updated_balance, 500)
   } finally {
     process.env.OPENAI_API_KEY = prevOpenAI ?? ''
+    await srv.close()
+  }
+})
+
+test('Delete khata transaction and delete customer safely recalculate balances and clean up FK records', async () => {
+  const srv = await startTestServer()
+  try {
+    // 1. Create a temporary customer with 2 khata entries
+    const cust = await (
+      await fetch(`${srv.baseUrl}/api/customers`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ full_name: 'Temp Delete User', phone_number: '03119998877' }),
+      })
+    ).json()
+
+    const tx1 = await (
+      await fetch(`${srv.baseUrl}/api/transactions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          customer_id: cust.id,
+          tx_type: 'credit',
+          amount: 1000,
+          description: 'Item A',
+          entry_source: 'manual',
+          confirmation_status: 'confirmed',
+          send_whatsapp: false,
+        }),
+      })
+    ).json()
+
+    await fetch(`${srv.baseUrl}/api/transactions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        customer_id: cust.id,
+        tx_type: 'credit',
+        amount: 500,
+        description: 'Item B',
+        entry_source: 'manual',
+        confirmation_status: 'confirmed',
+        send_whatsapp: false,
+      }),
+    })
+
+    // 2. Delete tx1 -> balance drops cleanly from 1500 to 500
+    const delTxRes = await fetch(`${srv.baseUrl}/api/transactions/${tx1.id}`, { method: 'DELETE' })
+    assert.equal(delTxRes.status, 200)
+    assert.equal((await delTxRes.json()).deleted, true)
+
+    const custAfterTxDel = await (await fetch(`${srv.baseUrl}/api/customers/${cust.id}`)).json()
+    assert.equal(custAfterTxDel.current_balance, 500)
+
+    // 3. Delete customer -> removes customer & remaining khata cleanly
+    const delCustRes = await fetch(`${srv.baseUrl}/api/customers/${cust.id}`, { method: 'DELETE' })
+    assert.equal(delCustRes.status, 200)
+    const delCustJson = await delCustRes.json()
+    assert.equal(delCustJson.deleted, true)
+    assert.equal(delCustJson.deleted_transactions, 1)
+
+    const goneCust = await fetch(`${srv.baseUrl}/api/customers/${cust.id}`)
+    assert.equal(goneCust.status, 404)
+  } finally {
     await srv.close()
   }
 })

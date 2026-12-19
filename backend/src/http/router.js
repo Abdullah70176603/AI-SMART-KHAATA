@@ -61,6 +61,10 @@ export class PureRouter {
     this.add('PATCH', pattern, handler)
   }
 
+  delete(pattern, handler) {
+    this.add('DELETE', pattern, handler)
+  }
+
   match(method, pathname) {
     const reqSegs = pathname.split('/').filter(Boolean)
     const upperMethod = method.toUpperCase()
