@@ -76,28 +76,204 @@ async function logAi(db, feature, inputSummary, outputSummary, modelUsed, status
   )
 }
 
-export async function matchCustomer(db, nameHint, preloadedCustomers = null) {
-  if (!nameHint) return null
-  const rawHint = String(nameHint).trim()
-  const hint = (URDU_NAME_ALIASES[rawHint] || rawHint).toLowerCase()
-  const customers = preloadedCustomers
-    ? preloadedCustomers
-    : (await db.query(`SELECT id, full_name, phone_number, credit_limit FROM customers ORDER BY id ASC`)).rows
-  for (const c of customers) {
-    const full = c.full_name.toLowerCase()
-    const tokens = full.split(/\s+/)
-    if (full === hint || tokens.includes(hint)) {
-      const totals = await computeCustomerTotals(db, c.id)
-      return {
-        id: Number(c.id),
-        full_name: c.full_name,
-        phone_number: c.phone_number,
-        current_balance: totals.current_balance,
-        credit_limit: Number(c.credit_limit),
+const FILLER_AND_COMMAND_WORDS = new Set([
+  'yaar', 'yar', 'bhai', 'janu', 'jan', 'zara', 'please', 'pls', 'plz', 'sir', 'ok', 'okay',
+  'acha', 'achha', 'hello', 'hi', 'salam', 'assalam', 'alaikum', 'suno', 'dekhna', 'dekho',
+  'add', 'new', 'create', 'search', 'find', 'lookup', 'show', 'list', 'generate', 'get', 'check',
+  'customer', 'customers', 'ledger', 'khata', 'khaata', 'khate', 'statement', 'transaction',
+  'transactions', 'entries', 'payment', 'payments', 'credit', 'credits', 'udhaar', 'udhar',
+  'naya', 'nayi', 'shamil', 'karo', 'kar', 'do', 'dein', 'dena', 'dikhao', 'batao', 'bataiye',
+  'dhoondo', 'banao', 'phone', 'number', 'mobile', 'with', 'named', 'name', 'account',
+  'ka', 'ke', 'ki', 'ko', 'ne', 'se', 'mein', 'me', 'par', 'pe', 'for', 'to', 'of', 'the', 'is',
+  'are', 'how', 'much', 'does', 'owe', 'owes', 'remaining', 'total', 'balance', 'kitna', 'kitne',
+  'kitni', 'baqi', 'baki', 'hisaab', 'hisab', 'paise', 'paisay', 'rupay', 'rupees', 'pkr', 'rs',
+  'hai', 'hain', 'hua', 'hui', 'huay', 'diye', 'diya', 'wapas', 'jama', 'karwaye', 'kiye',
+  'aur', 'and', 'aaj', 'today', 'abhi', 'likh', 'lo', 'kya', 'kis', 'kisi', 'kaun', 'sab',
+])
+
+function phoneticKey(word) {
+  let s = String(word || '').toLowerCase().replace(/[^a-z]/g, '')
+  if (!s) return ''
+  s = s
+    .replace(/ph/g, 'f')
+    .replace(/kh/g, 'k')
+    .replace(/gh/g, 'g')
+    .replace(/sh/g, 's')
+    .replace(/ch/g, 'c')
+    .replace(/q/g, 'k')
+    .replace(/w/g, 'v')
+    .replace(/ee|ea|ii|ie|ei/g, 'i')
+    .replace(/oo|uu|ou/g, 'u')
+    .replace(/aa+/g, 'a')
+  // Collapse consecutive repeated letters while keeping distinct vowels (so Amir != Ammar)
+  return s.replace(/(.)\1+/g, '$1')
+}
+
+function dedupSortedChars(word) {
+  const clean = String(word || '').toLowerCase().replace(/[^a-z]/g, '')
+  return [...new Set(clean)].sort().join('')
+}
+
+function levenshtein(a, b) {
+  const m = a.length
+  const n = b.length
+  if (m === 0) return n
+  if (n === 0) return m
+  const dp = Array.from({ length: m + 1 }, () => new Array(n + 1).fill(0))
+  for (let i = 0; i <= m; i++) dp[i][0] = i
+  for (let j = 0; j <= n; j++) dp[0][j] = j
+  for (let i = 1; i <= m; i++) {
+    for (let j = 1; j <= n; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1
+      dp[i][j] = Math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + cost)
+    }
+  }
+  return dp[m][n]
+}
+
+function scoreNameSimilarity(queryTokens, custFullName) {
+  const fullLower = custFullName.toLowerCase().trim()
+  const custTokens = fullLower.split(/\s+/).filter((t) => t.length >= 2)
+  let best = 0
+  let matchType = 'none'
+  let matchedWord = ''
+
+  for (const qt of queryTokens) {
+    if (qt.length < 2) continue
+    const qPhon = phoneticKey(qt)
+    const qSorted = dedupSortedChars(qt)
+    for (const ct of [fullLower, ...custTokens]) {
+      if (qt === ct) {
+        return { score: 1.0, matchType: 'exact', matchedWord: qt }
+      }
+      const cPhon = phoneticKey(ct)
+      const cSorted = dedupSortedChars(ct)
+      if (qPhon && cPhon && qPhon === cPhon) {
+        const s = 0.91
+        if (s > best) {
+          best = s
+          matchType = 'phonetic'
+          matchedWord = qt
+        }
+      } else if (qt.length >= 4 && ct.length >= 4 && qSorted === cSorted) {
+        // Handles STT letter transpositions like "Aaiqb" -> "Aqib"
+        const s = 0.89
+        if (s > best) {
+          best = s
+          matchType = 'phonetic'
+          matchedWord = qt
+        }
+      } else {
+        const dist = levenshtein(qt, ct)
+        const maxLen = Math.max(qt.length, ct.length)
+        const rawSim = maxLen > 0 ? 1 - dist / maxLen : 0
+        const phonDist = qPhon && cPhon ? levenshtein(qPhon, cPhon) : 99
+        const phonMax = Math.max(qPhon.length, cPhon.length)
+        const phonSim = phonMax > 0 ? 1 - phonDist / phonMax : 0
+        const combined = Math.max(rawSim, phonSim * 0.9)
+        if (combined >= 0.74 && combined > best) {
+          best = combined
+          matchType = 'fuzzy'
+          matchedWord = qt
+        }
       }
     }
   }
-  return null
+  return { score: best, matchType, matchedWord }
+}
+
+/**
+ * Unified phonetic & fuzzy customer resolver used by Voice, Text, and Shop Manager tools.
+ * Never guesses when multiple candidates are similarly plausible.
+ */
+export async function resolveCustomerCandidates(db, inputTextOrName, preloadedCustomers = null) {
+  const raw = String(inputTextOrName || '').trim()
+  if (!raw) {
+    return { matched_customer: null, candidates: [], ambiguous_customer: false, match_note: '' }
+  }
+
+  let expanded = raw.toLowerCase()
+  for (const [urduName, romanName] of Object.entries(URDU_NAME_ALIASES)) {
+    if (raw.includes(urduName)) {
+      expanded = `${expanded} ${romanName}`
+    }
+  }
+
+  const rawTokens = expanded
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .split(/\s+/)
+    .filter((t) => t.length >= 2 && !/^\d+$/.test(t) && !FILLER_AND_COMMAND_WORDS.has(t))
+
+  if (rawTokens.length === 0) {
+    return { matched_customer: null, candidates: [], ambiguous_customer: false, match_note: '' }
+  }
+
+  const customers = preloadedCustomers
+    ? preloadedCustomers
+    : (await db.query(`SELECT id, full_name, phone_number, credit_limit FROM customers ORDER BY id ASC`)).rows
+
+  const scored = []
+  for (const c of customers) {
+    const { score, matchType, matchedWord } = scoreNameSimilarity(rawTokens, c.full_name)
+    if (score >= 0.68) {
+      scored.push({ customer: c, score, matchType, matchedWord })
+    }
+  }
+  scored.sort((a, b) => b.score - a.score)
+
+  if (scored.length === 0) {
+    return { matched_customer: null, candidates: [], ambiguous_customer: false, match_note: '' }
+  }
+
+  const serializeCand = async (item) => {
+    const totals = await computeCustomerTotals(db, item.customer.id)
+    return {
+      id: Number(item.customer.id),
+      full_name: item.customer.full_name,
+      phone_number: item.customer.phone_number,
+      current_balance: totals.current_balance,
+      credit_limit: Number(item.customer.credit_limit),
+      match_score: Number(item.score.toFixed(2)),
+      match_type: item.matchType,
+      matched_word: item.matchedWord,
+    }
+  }
+
+  const top = scored[0]
+  const second = scored[1]
+  const isClearWinner =
+    top.score >= 0.75 &&
+    (!second || (top.score === 1.0 && second.score < 0.95) || top.score - second.score >= 0.14)
+
+  if (isClearWinner) {
+    const matched = await serializeCand(top)
+    const matchNote =
+      top.matchType !== 'exact'
+        ? `Phonetic/fuzzy match: "${top.matchedWord}" → ${matched.full_name}. Please verify before saving.`
+        : ''
+    return {
+      matched_customer: matched,
+      candidates: [matched],
+      ambiguous_customer: false,
+      match_note: matchNote,
+    }
+  }
+
+  const candidates = []
+  for (const item of scored.slice(0, 4)) {
+    candidates.push(await serializeCand(item))
+  }
+  return {
+    matched_customer: null,
+    candidates,
+    ambiguous_customer: true,
+    match_note: `Multiple possible customer matches found (${candidates.map((c) => c.full_name).join(', ')}). Please select the correct customer.`,
+  }
+}
+
+export async function matchCustomer(db, nameHint, preloadedCustomers = null) {
+  const res = await resolveCustomerCandidates(db, nameHint, preloadedCustomers)
+  return res.matched_customer
 }
 
 function extractPhoneHint(text) {
@@ -139,35 +315,23 @@ export async function ruleParseCommand(db, text, preloadedCustomers = null) {
   const customers = preloadedCustomers
     ? preloadedCustomers
     : (await db.query(`SELECT id, full_name, phone_number, credit_limit FROM customers ORDER BY id ASC`)).rows
-  let matched = null
-  for (const c of customers) {
-    const fullLower = c.full_name.toLowerCase()
-    const tokens = fullLower.split(/\s+/).filter((t) => t.length >= 2)
-    const fullRe = new RegExp(`\\b${escapeRegex(fullLower)}\\b`, 'i')
-    const tokenHit = tokens.some((t) => new RegExp(`\\b${escapeRegex(t)}\\b`, 'i').test(lower))
-    if (fullRe.test(lower) || tokenHit) {
-      const totals = await computeCustomerTotals(db, c.id)
-      matched = {
-        id: Number(c.id),
-        full_name: c.full_name,
-        phone_number: c.phone_number,
-        current_balance: totals.current_balance,
-        credit_limit: Number(c.credit_limit),
-      }
-      break
-    }
-  }
+
+  const resolved = await resolveCustomerCandidates(db, textWithoutPhone, customers)
+  const matched = resolved.matched_customer
 
   let detectedName = matched ? matched.full_name : null
   if (!detectedName) {
-    const nameHint = raw.match(
+    const strippedRaw = raw
+      .replace(/^\s*(?:yaar|yar|bhai|janu|zara|please|ok|acha|suno)\s+/i, '')
+      .trim()
+    const nameHint = strippedRaw.match(
       /^\s*([A-Za-z\u0600-\u06FF]+(?:\s+[A-Za-z\u0600-\u06FF]+)?)\s+(?:ka|ke|ki|ne|کا|کے|کی|نے)\b/i,
     )
     if (nameHint) {
       detectedName = nameHint[1].trim()
     } else {
-      const engHint = raw.match(
-        /\b(?:to|for)\s+([A-Za-z][A-Za-z\s'-]{1,40}?)(?:'s)?\s+(?:account|khata)\b/i,
+      const engHint = strippedRaw.match(
+        /\b(?:to|for|does)\s+([A-Za-z][A-Za-z\s'-]{1,40}?)(?:'s)?\s+(?:account|khata|owe|balance)\b/i,
       )
       if (engHint) detectedName = engHint[1].trim()
     }
@@ -201,12 +365,14 @@ export async function ruleParseCommand(db, text, preloadedCustomers = null) {
     }
   }
 
-  // 2. Show Outstanding Balances summary
+  // 2. Show Outstanding Balances summary (only when no specific customer is mentioned)
   const isOutstandingQuery =
-    (/\b(outstanding|baqi|baki|unpaid|sab ka udhaar|kis kis ka)\b/i.test(lower) ||
+    (/\b(outstanding|unpaid|sab ka udhaar|kis kis ka|all balances)\b/i.test(lower) ||
+      (/\b(baqi|baki)\b/i.test(lower) && !matched && !detectedName) ||
       /(?:بقایا|ادھار کی لسٹ)/.test(raw)) &&
     amount === null &&
-    !matched
+    !matched &&
+    !detectedName
   if (isOutstandingQuery) {
     return {
       intent: 'outstanding_summary',
@@ -279,19 +445,15 @@ export async function ruleParseCommand(db, text, preloadedCustomers = null) {
     }
   }
 
-  // 6. Single-customer Balance Query
-  let isBalanceQuery =
-    (/\b(balance|batao|kitna|hisaab|total)\b/i.test(lower) ||
-      ['بیلنس', 'حساب', 'کتنا', 'بتاؤ'].some((w) => lower.includes(w))) &&
-    !(hasCreditWord || hasPaymentWord)
+  // 6. Single-customer Balance Query (never treat a question without an amount as a new customer!)
+  const hasQuestionCue =
+    /\b(balance|batao|bataiye|kitna|kitne|kitni|baqi|baki|hisaab|hisab|total|how much|owe|owes|remaining|check|dekhna)\b/i.test(lower) ||
+    raw.includes('?') ||
+    ['بیلنس', 'حساب', 'کتنا', 'کتنے', 'باقی', 'بتاؤ'].some((w) => lower.includes(w))
 
-  if (
-    (/\b(balance|batao|kitna)\b/i.test(lower) ||
-      ['بیلنس', 'کتنا', 'بتاؤ'].some((w) => lower.includes(w))) &&
-    amount === null
-  ) {
-    isBalanceQuery = true
-  }
+  const isBalanceQuery =
+    (hasQuestionCue && amount === null) ||
+    (hasQuestionCue && !(hasCreditWord || hasPaymentWord))
 
   if (isBalanceQuery) {
     return {
@@ -300,6 +462,9 @@ export async function ruleParseCommand(db, text, preloadedCustomers = null) {
       amount: null,
       customer_name_detected: detectedName,
       matched_customer: matched,
+      candidate_customers: resolved.candidates,
+      ambiguous_customer: resolved.ambiguous_customer,
+      match_note: resolved.match_note || undefined,
       description: raw,
       requires_confirmation: false,
       mode: 'fast_local_rule',
@@ -332,10 +497,13 @@ export async function ruleParseCommand(db, text, preloadedCustomers = null) {
     amount,
     customer_name_detected: detectedName,
     matched_customer: matched,
+    candidate_customers: resolved.candidates,
+    ambiguous_customer: resolved.ambiguous_customer,
+    match_note: resolved.match_note || undefined,
     description: raw,
     requires_confirmation: true,
-    ambiguous,
-    ambiguity_reason: ambiguityReason || undefined,
+    ambiguous: ambiguous || resolved.ambiguous_customer,
+    ambiguity_reason: ambiguityReason || resolved.match_note || undefined,
     idempotency_key: crypto.randomUUID(),
     mode: 'fast_local_rule',
   }
@@ -1537,11 +1705,20 @@ async function executeShopManagerTool(db, toolName, args = {}, state = {}) {
       `SELECT * FROM customers WHERE full_name ILIKE $1 OR phone_number ILIKE $1 ORDER BY id ASC LIMIT 10`,
       [`%${mapped}%`],
     )
-    const out = []
-    for (const c of rows) {
-      out.push(await serializeCustomer(db, c))
+    if (rows.length > 0) {
+      const out = []
+      for (const c of rows) {
+        out.push(await serializeCustomer(db, c))
+      }
+      return { count: out.length, customers: out }
     }
-    return { count: out.length, customers: out }
+    const fuzzy = await resolveCustomerCandidates(db, q)
+    return {
+      count: fuzzy.candidates.length,
+      customers: fuzzy.candidates,
+      ambiguous: fuzzy.ambiguous_customer,
+      note: fuzzy.match_note || undefined,
+    }
   }
 
   if (toolName === 'get_customer_ledger') {
@@ -1626,25 +1803,19 @@ async function executeShopManagerTool(db, toolName, args = {}, state = {}) {
       const { rows } = await db.query(`SELECT * FROM customers WHERE id = $1`, [Number(rawQuery)])
       if (rows[0]) matched = await serializeCustomer(db, rows[0])
     } else {
-      const mapped = URDU_NAME_ALIASES[rawQuery] || rawQuery
-      const { rows } = await db.query(
-        `SELECT * FROM customers WHERE full_name ILIKE $1 ORDER BY id ASC LIMIT 5`,
-        [`%${mapped}%`],
-      )
-      if (rows.length > 1) {
-        const exact = rows.find((r) => r.full_name.toLowerCase() === mapped.toLowerCase())
-        if (exact) {
-          matched = await serializeCustomer(db, exact)
-        } else {
-          return {
-            ok: false,
-            ambiguous_customers: rows.map((r) => ({ id: Number(r.id), full_name: r.full_name, phone_number: r.phone_number })),
-            message: 'Multiple customers match this name. Ask the owner which specific customer they mean.',
-          }
+      const resolved = await resolveCustomerCandidates(db, rawQuery)
+      if (resolved.ambiguous_customer) {
+        return {
+          ok: false,
+          ambiguous_customers: resolved.candidates.map((c) => ({
+            id: c.id,
+            full_name: c.full_name,
+            phone_number: c.phone_number,
+          })),
+          message: 'Multiple customers match this name. Ask the owner which specific customer they mean.',
         }
-      } else if (rows.length === 1) {
-        matched = await serializeCustomer(db, rows[0])
       }
+      matched = resolved.matched_customer
     }
 
     if (!matched) {

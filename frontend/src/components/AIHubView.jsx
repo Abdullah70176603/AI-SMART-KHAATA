@@ -146,9 +146,12 @@ export default function AIHubView({ customers, health, onRefresh }) {
 
     if (resData.intent === 'balance_query') {
       const cust = resData.matched_customer
+      const cands = resData.candidate_customers || []
       setBalanceReply(
         cust
           ? `${cust.full_name} ka current outstanding balance ${formatPKR(cust.current_balance)} hai (Limit: ${formatPKR(cust.credit_limit)}).`
+          : resData.ambiguous_customer && cands.length > 0
+          ? `Multiple matches: ${cands.map((c) => `${c.full_name} (${formatPKR(c.current_balance)})`).join(' • ')}`
           : resData.customer_name_detected
           ? `Customer "${resData.customer_name_detected}" database mein maujood nahi hai.`
           : 'Customer identify nahi ho saka. Kripya full name likhen.',
@@ -1476,6 +1479,24 @@ export default function AIHubView({ customers, health, onRefresh }) {
                   initialTypedName={draft.customer_name_detected || ''}
                   onCustomerCreated={onRefresh}
                 />
+                {draft.match_note && (
+                  <p className="mt-1.5 text-[11px] text-[var(--warn-text)]">{draft.match_note}</p>
+                )}
+                {!draftCustomerId && Array.isArray(draft.candidate_customers) && draft.candidate_customers.length > 0 && (
+                  <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                    <span className="text-[11px] text-[var(--text-secondary)]">Did you mean:</span>
+                    {draft.candidate_customers.map((cand) => (
+                      <button
+                        key={cand.id}
+                        type="button"
+                        onClick={() => setDraftCustomerId(String(cand.id))}
+                        className="text-[11px] px-2.5 py-1 rounded-full border border-[var(--accent-primary)]/40 bg-[var(--bg-panel)] text-[var(--accent-primary)] font-semibold hover:bg-[var(--bg-secondary)]"
+                      >
+                        {cand.full_name} ({formatPKR(cand.current_balance)})
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
               <div className="grid grid-cols-2 gap-3">
                 <div>

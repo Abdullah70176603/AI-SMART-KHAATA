@@ -1786,6 +1786,27 @@ test('Conversational AI Shop Manager: OpenAI tool-calling, multi-turn follow-ups
     assert.equal(fb.action.data.matched_customer.full_name, 'Aqib')
     assert.equal(fb.action.data.tx_type, 'payment')
     assert.equal(fb.action.data.amount, 300)
+
+    // Verify phonetic/fuzzy matching ("Aaiqb" -> "Aqib", "Shahmir" -> "Shahmeer")
+    // and short balance question ("Yaar Aqib ka udhaar kitna hai?" -> balance_query, NOT add_customer)
+    for (const [cmd, expIntent, expName, expAmt] of [
+      ['Yaar Aqib ka udhaar kitna hai?', 'balance_query', 'Aqib', null],
+      ['Aaiqb ke khate mein 450 udhaar add karo', 'transaction_draft', 'Aqib', 450],
+      ['Shahmir ne 1200 wapis kar diye', 'transaction_draft', 'Shahmeer', 1200],
+      ['Aaiqb ke kitne paise baqi hain?', 'balance_query', 'Aqib', null],
+    ]) {
+      const p = await (
+        await fetch(`${srv.baseUrl}/api/ai/parse-text`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ command: cmd, source: 'voice' }),
+        })
+      ).json()
+      assert.equal(p.intent, expIntent, `Failed intent for: ${cmd}`)
+      assert.equal(p.matched_customer?.full_name, expName, `Failed customer match for: ${cmd}`)
+      assert.equal(p.amount, expAmt, `Failed amount for: ${cmd}`)
+      assert.notEqual(p.new_customer_required, true, `Must not treat existing customer as new: ${cmd}`)
+    }
   } finally {
     setOpenAIClientFactory(null)
     process.env.OPENAI_API_KEY = prevOpenAI ?? ''
