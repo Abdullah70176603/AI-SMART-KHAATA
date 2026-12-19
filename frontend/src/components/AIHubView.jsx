@@ -56,6 +56,7 @@ export default function AIHubView({ customers, health, onRefresh }) {
   const [balanceReply, setBalanceReply] = useState(null)
   const [actionResult, setActionResult] = useState(null)
   const [addCustomerDraft, setAddCustomerDraft] = useState(null)
+  const [unclearIntentInfo, setUnclearIntentInfo] = useState(null)
 
   // Voice recording & fast incremental pipeline (OpenAI primary + Browser Speech fallback)
   const [recording, setRecording] = useState(false)
@@ -143,6 +144,15 @@ export default function AIHubView({ customers, health, onRefresh }) {
   const populateDraft = (resData, source) => {
     setActionResult(null)
     setAddCustomerDraft(null)
+    setUnclearIntentInfo(null)
+
+    if (resData.intent === 'unclear_intent') {
+      setPendingVoiceSession(null)
+      setDraft(null)
+      setBalanceReply(null)
+      setUnclearIntentInfo(resData)
+      return
+    }
 
     if (resData.intent === 'balance_query') {
       const cust = resData.matched_customer
@@ -235,6 +245,10 @@ export default function AIHubView({ customers, health, onRefresh }) {
     setAiError('')
     setAiSuccess('')
     setSttNotice('')
+    setDraft(null)
+    setPendingVoiceSession(null)
+    setUnclearIntentInfo(null)
+    setBalanceReply(null)
     setVoiceBusy(true)
     const noServerSttConfigured =
       health !== null && !health.openai_configured && !health.groq_configured
@@ -699,6 +713,7 @@ export default function AIHubView({ customers, health, onRefresh }) {
     setPendingVoiceSession(null)
     setDraft(null)
     setAddCustomerDraft(null)
+    setUnclearIntentInfo(null)
     setNewVoicePhone('')
     setRecognizedText('')
     if (token) {
@@ -1242,9 +1257,14 @@ export default function AIHubView({ customers, health, onRefresh }) {
                   Cancel
                 </button>
                 <button
-                  disabled={savingDraft}
+                  disabled={
+                    savingDraft ||
+                    !draftCustomerId ||
+                    !['credit', 'payment'].includes(draftType) ||
+                    !(Number(draftAmount) > 0)
+                  }
                   type="submit"
-                  className="btn-primary px-5 py-2 rounded-full flex items-center gap-1.5"
+                  className="btn-primary px-5 py-2 rounded-full flex items-center gap-1.5 disabled:opacity-50"
                 >
                   <CheckCircle2 className="w-4 h-4" />
                   <span>{savingDraft ? 'Saving...' : 'Save Number & Continue'}</span>
@@ -1301,9 +1321,14 @@ export default function AIHubView({ customers, health, onRefresh }) {
                   Cancel
                 </button>
                 <button
-                  disabled={savingDraft}
+                  disabled={
+                    savingDraft ||
+                    !draftCustomerId ||
+                    !['credit', 'payment'].includes(draftType) ||
+                    !(Number(draftAmount) > 0)
+                  }
                   type="submit"
-                  className="btn-primary px-5 py-2 rounded-full flex items-center gap-1.5"
+                  className="btn-primary px-5 py-2 rounded-full flex items-center gap-1.5 disabled:opacity-50"
                 >
                   <CheckCircle2 className="w-4 h-4" />
                   <span>{savingDraft ? 'Saving...' : 'Create Customer'}</span>
@@ -1546,15 +1571,46 @@ export default function AIHubView({ customers, health, onRefresh }) {
                   Discard
                 </button>
                 <button
-                  disabled={savingDraft}
+                  disabled={
+                    savingDraft ||
+                    !draftCustomerId ||
+                    !['credit', 'payment'].includes(draftType) ||
+                    !(Number(draftAmount) > 0)
+                  }
                   type="submit"
-                  className="btn-primary px-5 py-2 rounded-full flex items-center gap-1.5"
+                  className="btn-primary px-5 py-2 rounded-full flex items-center gap-1.5 disabled:opacity-50"
                 >
                   <CheckCircle2 className="w-4 h-4" />
                   <span>{savingDraft ? 'Saving...' : 'Approve & Save'}</span>
                 </button>
               </div>
             </form>
+          ) : unclearIntentInfo ? (
+            <div className="animate-card-enter space-y-3 text-xs">
+              <div
+                className="rounded-xl border p-4 space-y-2"
+                style={{
+                  backgroundColor: 'var(--warn-bg)',
+                  borderColor: 'var(--warn-border)',
+                  color: 'var(--warn-text)',
+                }}
+              >
+                <p className="font-bold text-sm">Clarification Needed — No Transaction Created</p>
+                <p>{unclearIntentInfo.clarification_reason || unclearIntentInfo.ambiguity_reason}</p>
+              </div>
+              <p className="text-[11px] text-[var(--text-secondary)]">
+                Edit the recognized speech above and click <strong>Apply Edit &amp; Re-Extract</strong>, or record again clearly.
+              </p>
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={cancelPendingVoice}
+                  className="btn-secondary px-4 py-2 rounded-full"
+                >
+                  Discard
+                </button>
+              </div>
+            </div>
           ) : (
             <div className="rounded-xl border border-dashed border-[var(--border-strong)] py-14 text-center text-xs text-[var(--text-secondary)]">
               Submit a voice recording, receipt image, or Urdu/English command on the left to preview extracted details here.

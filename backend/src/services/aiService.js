@@ -404,12 +404,13 @@ export async function ruleParseCommand(db, text, preloadedCustomers = null) {
     }
   }
 
-  // 3. Ledger / Statement report command (without explicit credit/payment amount)
+  // 3. Ledger / Account / Statement lookup command (without explicit credit/payment amount)
   const isLedgerQuery =
-    (/\b(ledger|statement|hisab kitab|history|khata|khaata)\b/i.test(lower) ||
-      /(?:کھاتہ|لیجر|اسٹیٹمنٹ)/.test(raw)) &&
+    (/\b(ledger|statement|hisab kitab|history|khata|khaata|account|profile|details?)\b/i.test(lower) ||
+      /(?:کھاتہ|لیجر|اسٹیٹمنٹ|اکاؤنٹ)/.test(raw)) &&
     amount === null &&
-    !/\b(add|udhaar|udhar|credit|payment|pay|paid|diye|jama)\b/i.test(lower)
+    !(hasCreditWord && /\b(add|do|karo|dein)\b/i.test(lower) && !/\b(account|profile|details?|ledger|statement|khata|khaata)\b/i.test(lower)) &&
+    !hasPaymentWord
   if (isLedgerQuery) {
     return {
       intent: 'ledger_report',
@@ -489,24 +490,51 @@ export async function ruleParseCommand(db, text, preloadedCustomers = null) {
     }
   }
 
-  // 7. Transaction Draft (Credit / Payment) — flag ambiguity if type is unclear
+  // 7. Strict Transaction Validation — never generate a transaction draft from unclear/random speech
   const explicitCredit =
     /\b(udhaar|udhar|credit|borrow|add)\b/i.test(lower) || lower.includes('ادھار')
   let txType = null
-  let ambiguous = false
-  let ambiguityReason = ''
+  let clarityReason = ''
   if (hasPaymentWord && !explicitCredit) {
     txType = 'payment'
   } else if (explicitCredit && !hasPaymentWord) {
     txType = 'credit'
   } else if (hasCreditWord && !hasPaymentWord) {
     txType = 'credit'
+  } else if (hasPaymentWord && explicitCredit) {
+    clarityReason = 'Command mentions both credit and payment — please clarify whether this is Credit (Udhaar) or Payment.'
+  } else if (amount !== null && amount > 0) {
+    clarityReason = `Transaction type is unclear${matched ? ` for ${matched.full_name}` : ''} (Rs. ${amount}). Please specify whether this is Credit (Udhaar) or Payment Received.`
   } else {
-    ambiguous = true
-    ambiguityReason =
-      hasPaymentWord && explicitCredit
-        ? 'Command mentions both credit and payment — please select Transaction Type before saving.'
-        : 'Transaction type is unclear (Credit vs Payment). Please select type before saving.'
+    clarityReason = 'Unclear voice or text command: no valid PKR amount and transaction type detected. Please repeat or clarify (e.g., "Anas ko 500 ka udhaar do" or "Anas ka balance batao").'
+  }
+
+  const hasValidAmount = amount !== null && Number.isFinite(amount) && amount > 0
+  const hasCustomer = Boolean(matched || detectedName)
+
+  if (!txType || !hasValidAmount || !hasCustomer) {
+    if (!hasValidAmount && txType && !clarityReason) {
+      clarityReason = 'Amount is missing or invalid. Please specify a valid PKR amount.'
+    } else if (!hasCustomer && !clarityReason) {
+      clarityReason = 'Customer name could not be identified. Please include the customer name.'
+    }
+    return {
+      intent: 'unclear_intent',
+      tx_type: txType,
+      amount: hasValidAmount ? amount : null,
+      customer_name_detected: detectedName,
+      matched_customer: matched,
+      candidate_customers: resolved.candidates,
+      ambiguous_customer: resolved.ambiguous_customer,
+      match_note: resolved.match_note || undefined,
+      clarification_needed: true,
+      clarification_reason: clarityReason,
+      description: raw,
+      requires_confirmation: false,
+      ambiguous: true,
+      ambiguity_reason: clarityReason,
+      mode: 'fast_local_rule',
+    }
   }
 
   return {
@@ -520,8 +548,8 @@ export async function ruleParseCommand(db, text, preloadedCustomers = null) {
     match_note: resolved.match_note || undefined,
     description: raw,
     requires_confirmation: true,
-    ambiguous: ambiguous || resolved.ambiguous_customer,
-    ambiguity_reason: ambiguityReason || resolved.match_note || undefined,
+    ambiguous: resolved.ambiguous_customer,
+    ambiguity_reason: resolved.match_note || undefined,
     idempotency_key: crypto.randomUUID(),
     mode: 'fast_local_rule',
   }
@@ -849,7 +877,7 @@ export async function extractTransactionFromText(
 
   const clearlyResolvedLocally =
     !needsScriptTranslation &&
-    (['outstanding_summary', 'search_customer', 'search_transactions', 'ledger_report'].includes(
+    (['outstanding_summary', 'search_customer', 'search_transactions', 'ledger_report', 'unclear_intent'].includes(
       localParsed.intent,
     ) ||
       (localParsed.intent === 'add_customer' && localParsed.customer_name_detected !== null) ||

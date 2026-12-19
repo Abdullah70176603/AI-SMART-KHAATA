@@ -1809,6 +1809,7 @@ test('Conversational AI Shop Manager: OpenAI tool-calling, multi-turn follow-ups
     }
 
     // Multi-word name "Abdullah Hasan 500" must NOT auto-select single-word "Hassan"
+    // and missing tx_type must return unclear_intent (never a ready-to-save draft)
     const abdullah = await (
       await fetch(`${srv.baseUrl}/api/ai/parse-text`, {
         method: 'POST',
@@ -1816,11 +1817,76 @@ test('Conversational AI Shop Manager: OpenAI tool-calling, multi-turn follow-ups
         body: JSON.stringify({ command: 'Abdullah Hasan 500', source: 'voice' }),
       })
     ).json()
+    assert.equal(abdullah.intent, 'unclear_intent')
     assert.equal(abdullah.matched_customer, null)
     assert.equal(abdullah.customer_name_detected, 'Abdullah Hasan')
     assert.equal(abdullah.amount, 500)
     assert.equal(abdullah.ambiguous_customer, true)
     assert.equal(abdullah.candidate_customers[0].full_name, 'Hassan')
+    assert.equal(abdullah.requires_confirmation, false)
+
+    // Strict intent classification regression tests (Anas, Aqib, Shahmeer)
+    const unclear1 = await (
+      await fetch(`${srv.baseUrl}/api/ai/parse-text`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ command: 'Anas ke pass baith karo', source: 'voice' }),
+      })
+    ).json()
+    assert.equal(unclear1.intent, 'unclear_intent')
+    assert.equal(unclear1.requires_confirmation, false)
+    assert.equal(unclear1.clarification_needed, true)
+
+    const unclear2 = await (
+      await fetch(`${srv.baseUrl}/api/ai/parse-text`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ command: 'Anas ko 500', source: 'voice' }),
+      })
+    ).json()
+    assert.equal(unclear2.intent, 'unclear_intent')
+    assert.equal(unclear2.requires_confirmation, false)
+    assert.equal(unclear2.amount, 500)
+
+    const balAnas = await (
+      await fetch(`${srv.baseUrl}/api/ai/parse-text`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ command: 'Anas ke paas kitna baqi hai?', source: 'voice' }),
+      })
+    ).json()
+    assert.equal(balAnas.intent, 'balance_query')
+
+    const acctAnas = await (
+      await fetch(`${srv.baseUrl}/api/ai/parse-text`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ command: 'Anas ka account dikhao', source: 'voice' }),
+      })
+    ).json()
+    assert.equal(acctAnas.intent, 'ledger_report')
+
+    const crAnas = await (
+      await fetch(`${srv.baseUrl}/api/ai/parse-text`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ command: 'Anas ko 500 ka udhaar do', source: 'voice' }),
+      })
+    ).json()
+    assert.equal(crAnas.intent, 'transaction_draft')
+    assert.equal(crAnas.tx_type, 'credit')
+    assert.equal(crAnas.amount, 500)
+
+    const payAnas = await (
+      await fetch(`${srv.baseUrl}/api/ai/parse-text`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ command: 'Anas ne 500 wapas kiye', source: 'voice' }),
+      })
+    ).json()
+    assert.equal(payAnas.intent, 'transaction_draft')
+    assert.equal(payAnas.tx_type, 'payment')
+    assert.equal(payAnas.amount, 500)
   } finally {
     setOpenAIClientFactory(null)
     process.env.OPENAI_API_KEY = prevOpenAI ?? ''
