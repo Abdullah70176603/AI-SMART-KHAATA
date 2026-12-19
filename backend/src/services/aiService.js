@@ -2082,6 +2082,29 @@ async function buildShopManagerFallback(db, userMessage, history, aiStatus, lang
     }
   }
 
+  if (parsed.intent === 'balance_query' && parsed.matched_customer) {
+    const answer = deterministicChatbotAnswer(parsed.matched_customer.full_name, ctx)
+    return {
+      reply: parsed.match_note ? `${answer}\n(${parsed.match_note})` : answer,
+      mode: 'shop_manager_fallback',
+      ai_status: aiStatus,
+      tools_used: ['resolveCustomerCandidates', 'buildSafeDbContext'],
+      action: null,
+      language,
+    }
+  }
+
+  if (parsed.intent === 'balance_query' && parsed.ambiguous_customer && parsed.candidate_customers?.length) {
+    return {
+      reply: `Multiple matches found: ${parsed.candidate_customers.map((c) => `${c.full_name} (Rs. ${c.current_balance.toLocaleString('en-US')})`).join(', ')}. Kis customer ki baat ho rahi hai?`,
+      mode: 'shop_manager_fallback',
+      ai_status: aiStatus,
+      tools_used: ['resolveCustomerCandidates'],
+      action: null,
+      language,
+    }
+  }
+
   const answer = deterministicChatbotAnswer(resolvedCommand, ctx)
   return {
     reply: answer,
