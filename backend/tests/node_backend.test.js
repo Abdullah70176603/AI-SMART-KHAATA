@@ -1642,3 +1642,153 @@ test('Groq Whisper low-latency STT primary path and AbortController cancellation
     await srv.close()
   }
 })
+
+test('Conversational AI Shop Manager: OpenAI tool-calling, multi-turn follow-ups, confirmation preview, and fallback', async () => {
+  const prevOpenAI = process.env.OPENAI_API_KEY
+  process.env.OPENAI_API_KEY = 'sk-shop-manager-mock'
+
+  let turn = 0
+  setOpenAIClientFactory(() => ({
+    chat: {
+      completions: {
+        create: async ({ messages }) => {
+          const last = messages[messages.length - 1]
+          if (last.role === 'user') {
+            turn += 1
+            if (turn === 1) {
+              return {
+                choices: [
+                  {
+                    message: {
+                      role: 'assistant',
+                      content: null,
+                      tool_calls: [
+                        {
+                          id: 'call_lookup_1',
+                          type: 'function',
+                          function: { name: 'lookup_customer', arguments: JSON.stringify({ query: 'Shahmeer' }) },
+                        },
+                      ],
+                    },
+                  },
+                ],
+              }
+            }
+            return {
+              choices: [
+                {
+                  message: {
+                    role: 'assistant',
+                    content: null,
+                    tool_calls: [
+                      {
+                        id: 'call_draft_2',
+                        type: 'function',
+                        function: {
+                          name: 'prepare_transaction_draft',
+                          arguments: JSON.stringify({
+                            customer_query: 'Shahmeer',
+                            tx_type: 'payment',
+                            amount: 500,
+                            description: 'Cash returned by Shahmeer',
+                          }),
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            }
+          }
+          // Second step after tool result
+          if (turn === 1) {
+            return {
+              choices: [
+                {
+                  message: {
+                    role: 'assistant',
+                    content: 'Shahmeer ka current balance Rs. 2,080 hai (Credit Limit: Rs. 30,000).',
+                  },
+                },
+              ],
+            }
+          }
+          return {
+            choices: [
+              {
+                message: {
+                  role: 'assistant',
+                  content: 'Shahmeer ke Rs. 500 payment ka preview tayyar hai. Approve & Save dabayein.',
+                },
+              },
+            ],
+          }
+        },
+      },
+    },
+  }))
+
+  const srv = await startTestServer()
+  try {
+    // Turn 1: Natural question
+    const r1 = await (
+      await fetch(`${srv.baseUrl}/api/ai/shop-manager`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          message: 'Yaar dekhna Shahmeer ke paas kitne paise baqi hain?',
+          history: [],
+          language: 'roman_urdu',
+        }),
+      })
+    ).json()
+    assert.equal(r1.mode, 'openai_tool_manager')
+    assert.equal(r1.ai_status, 'openai_ok')
+    assert.ok(r1.tools_used.includes('lookup_customer'))
+    assert.ok(r1.reply.includes('2,080'))
+
+    // Turn 2: Follow-up pronoun "Usne abhi 500 wapis kar diye, likh lo"
+    const r2 = await (
+      await fetch(`${srv.baseUrl}/api/ai/shop-manager`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          message: 'Usne abhi 500 wapis kar diye, likh lo',
+          history: [
+            { role: 'user', text: 'Yaar dekhna Shahmeer ke paas kitne paise baqi hain?' },
+            { role: 'assistant', text: r1.reply },
+          ],
+          language: 'roman_urdu',
+        }),
+      })
+    ).json()
+    assert.equal(r2.mode, 'openai_tool_manager')
+    assert.equal(r2.action.type, 'transaction_draft')
+    assert.equal(r2.action.data.tx_type, 'payment')
+    assert.equal(r2.action.data.amount, 500)
+    assert.equal(r2.action.data.matched_customer.full_name, 'Shahmeer')
+    assert.equal(r2.action.data.requires_confirmation, true)
+
+    // Verify fallback pronoun resolution when OpenAI key is missing
+    process.env.OPENAI_API_KEY = ''
+    const fb = await (
+      await fetch(`${srv.baseUrl}/api/ai/shop-manager`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          message: 'Usne 300 rupay wapis diye',
+          history: [{ role: 'user', text: 'Aqib ka balance batao' }],
+        }),
+      })
+    ).json()
+    assert.equal(fb.mode, 'shop_manager_fallback')
+    assert.equal(fb.ai_status, 'openai_key_missing')
+    assert.equal(fb.action.data.matched_customer.full_name, 'Aqib')
+    assert.equal(fb.action.data.tx_type, 'payment')
+    assert.equal(fb.action.data.amount, 300)
+  } finally {
+    setOpenAIClientFactory(null)
+    process.env.OPENAI_API_KEY = prevOpenAI ?? ''
+    await srv.close()
+  }
+})

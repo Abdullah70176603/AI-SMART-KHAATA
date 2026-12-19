@@ -1419,3 +1419,505 @@ export async function generateDailyBusinessReport(db) {
     mode,
   }
 }
+
+const SHOP_MANAGER_TOOLS = [
+  {
+    type: 'function',
+    function: {
+      name: 'get_store_summary',
+      description:
+        'Get live AL JANNAT Store summary: total customers, total outstanding credit, today/monthly credit & payments, top outstanding & top paying customers, and near/over credit limit accounts.',
+      parameters: { type: 'object', properties: {}, additionalProperties: false },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'lookup_customer',
+      description:
+        'Search customers by full name, partial name, or phone number and return exact balances, credit limits, and lifetime totals.',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: 'Customer name (English, Roman Urdu, or Urdu) or phone number' },
+        },
+        required: ['query'],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'get_customer_ledger',
+      description: 'Fetch recent confirmed transactions for a specific customer ID.',
+      parameters: {
+        type: 'object',
+        properties: {
+          customer_id: { type: 'integer' },
+          limit: { type: 'integer', default: 10 },
+        },
+        required: ['customer_id'],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'search_transactions',
+      description: 'Search store transactions by keyword, customer name, or type (credit, payment, adjustment, reversal).',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string' },
+          tx_type: { type: 'string', enum: ['credit', 'payment', 'adjustment', 'reversal', ''] },
+          limit: { type: 'integer', default: 10 },
+        },
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'prepare_transaction_draft',
+      description:
+        'Prepare a credit (udhaar) or payment (jama/wasooli) confirmation preview. NEVER writes to database until owner clicks Approve & Save. Only call when customer, tx_type, and positive amount are known.',
+      parameters: {
+        type: 'object',
+        properties: {
+          customer_query: { type: 'string', description: 'Customer name or numeric ID' },
+          tx_type: { type: 'string', enum: ['credit', 'payment'] },
+          amount: { type: 'number', description: 'Positive amount in PKR' },
+          description: { type: 'string', description: 'Items or note for this entry' },
+        },
+        required: ['customer_query', 'tx_type', 'amount'],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'prepare_new_customer',
+      description:
+        'Prepare a new customer creation preview. Ask the owner for phone number if missing.',
+      parameters: {
+        type: 'object',
+        properties: {
+          full_name: { type: 'string' },
+          phone_number: { type: 'string' },
+          credit_limit: { type: 'number', default: 20000 },
+        },
+        required: ['full_name'],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'get_daily_report',
+      description: 'Get verified daily credit, payments, limit alerts, unusual spikes, and suggested actions.',
+      parameters: { type: 'object', properties: {}, additionalProperties: false },
+    },
+  },
+]
+
+async function executeShopManagerTool(db, toolName, args = {}, state = {}) {
+  if (toolName === 'get_store_summary') {
+    return await buildSafeDbContext(db)
+  }
+
+  if (toolName === 'lookup_customer') {
+    const q = String(args.query || '').trim()
+    const mapped = URDU_NAME_ALIASES[q] || q
+    const { rows } = await db.query(
+      `SELECT * FROM customers WHERE full_name ILIKE $1 OR phone_number ILIKE $1 ORDER BY id ASC LIMIT 10`,
+      [`%${mapped}%`],
+    )
+    const out = []
+    for (const c of rows) {
+      out.push(await serializeCustomer(db, c))
+    }
+    return { count: out.length, customers: out }
+  }
+
+  if (toolName === 'get_customer_ledger') {
+    const cid = Number(args.customer_id)
+    const limit = Math.max(1, Math.min(25, Number(args.limit || 10)))
+    const { rows: custRows } = await db.query(`SELECT * FROM customers WHERE id = $1`, [cid])
+    if (!custRows[0]) return { error: 'Customer not found.' }
+    const customer = await serializeCustomer(db, custRows[0])
+    const { rows: txRows } = await db.query(
+      `SELECT * FROM transactions WHERE customer_id = $1 AND confirmation_status = 'confirmed' ORDER BY tx_date DESC, id DESC LIMIT $2`,
+      [cid, limit],
+    )
+    return {
+      customer,
+      transactions: txRows.map((t) => ({
+        id: Number(t.id),
+        tx_type: t.tx_type,
+        amount: Number(t.amount),
+        description: t.description,
+        tx_date: toDateString(t.tx_date),
+        tx_time: t.tx_time,
+        entry_source: t.entry_source,
+      })),
+    }
+  }
+
+  if (toolName === 'search_transactions') {
+    const q = String(args.query || '').trim()
+    const txType = String(args.tx_type || '').trim()
+    const limit = Math.max(1, Math.min(25, Number(args.limit || 10)))
+    const conds = [`t.confirmation_status = 'confirmed'`]
+    const params = []
+    let idx = 1
+    if (q) {
+      conds.push(`(c.full_name ILIKE $${idx} OR t.description ILIKE $${idx})`)
+      params.push(`%${q}%`)
+      idx += 1
+    }
+    if (['credit', 'payment', 'adjustment', 'reversal'].includes(txType)) {
+      conds.push(`t.tx_type = $${idx}`)
+      params.push(txType)
+      idx += 1
+    }
+    params.push(limit)
+    const { rows } = await db.query(
+      `SELECT t.id, t.tx_type, t.amount, t.description, t.tx_date, t.tx_time, c.full_name AS customer_name
+       FROM transactions t
+       LEFT JOIN customers c ON c.id = t.customer_id
+       WHERE ${conds.join(' AND ')}
+       ORDER BY t.tx_date DESC, t.id DESC
+       LIMIT $${idx}`,
+      params,
+    )
+    return {
+      count: rows.length,
+      transactions: rows.map((r) => ({
+        id: Number(r.id),
+        customer_name: r.customer_name,
+        tx_type: r.tx_type,
+        amount: Number(r.amount),
+        description: r.description,
+        tx_date: toDateString(r.tx_date),
+      })),
+    }
+  }
+
+  if (toolName === 'prepare_transaction_draft') {
+    const rawQuery = String(args.customer_query || '').trim()
+    const txType = args.tx_type
+    const amount = Number(args.amount)
+    const desc = String(args.description || '').trim() || `AI Manager ${txType} entry`
+
+    if (!['credit', 'payment'].includes(txType)) {
+      return { ok: false, error: 'Transaction type must be credit or payment. Please ask the owner to clarify.' }
+    }
+    if (!Number.isFinite(amount) || amount <= 0) {
+      return { ok: false, error: 'Amount must be a positive PKR number. Please ask the owner for the exact amount.' }
+    }
+
+    let matched = null
+    if (/^\d+$/.test(rawQuery)) {
+      const { rows } = await db.query(`SELECT * FROM customers WHERE id = $1`, [Number(rawQuery)])
+      if (rows[0]) matched = await serializeCustomer(db, rows[0])
+    } else {
+      const mapped = URDU_NAME_ALIASES[rawQuery] || rawQuery
+      const { rows } = await db.query(
+        `SELECT * FROM customers WHERE full_name ILIKE $1 ORDER BY id ASC LIMIT 5`,
+        [`%${mapped}%`],
+      )
+      if (rows.length > 1) {
+        const exact = rows.find((r) => r.full_name.toLowerCase() === mapped.toLowerCase())
+        if (exact) {
+          matched = await serializeCustomer(db, exact)
+        } else {
+          return {
+            ok: false,
+            ambiguous_customers: rows.map((r) => ({ id: Number(r.id), full_name: r.full_name, phone_number: r.phone_number })),
+            message: 'Multiple customers match this name. Ask the owner which specific customer they mean.',
+          }
+        }
+      } else if (rows.length === 1) {
+        matched = await serializeCustomer(db, rows[0])
+      }
+    }
+
+    if (!matched) {
+      const draft = {
+        intent: 'transaction_draft',
+        tx_type: txType,
+        amount,
+        description: desc,
+        customer_name_detected: rawQuery,
+        matched_customer: null,
+        new_customer_required: true,
+        requires_confirmation: true,
+        idempotency_key: `mgr-${crypto.randomBytes(6).toString('hex')}`,
+      }
+      await attachPendingCustomerSession(db, draft, `${rawQuery} ${txType} ${amount}`, 'roman_urdu')
+      state.pendingAction = { type: 'new_customer_required', data: draft }
+      return {
+        ok: true,
+        new_customer_required: true,
+        customer_name: rawQuery,
+        tx_type: txType,
+        amount,
+        note: 'Customer does not exist yet. Ask the owner for their mobile number to create the customer and preview the transaction.',
+      }
+    }
+
+    const projectedBalance =
+      txType === 'credit'
+        ? Number((matched.current_balance + amount).toFixed(2))
+        : Number((matched.current_balance - amount).toFixed(2))
+
+    const draft = {
+      intent: 'transaction_draft',
+      tx_type: txType,
+      amount,
+      description: desc,
+      customer_name_detected: matched.full_name,
+      matched_customer: matched,
+      projected_balance: projectedBalance,
+      exceeds_limit: txType === 'credit' && projectedBalance > matched.credit_limit,
+      requires_confirmation: true,
+      idempotency_key: `mgr-${crypto.randomBytes(6).toString('hex')}`,
+    }
+    state.pendingAction = { type: 'transaction_draft', data: draft }
+    return {
+      ok: true,
+      preview_ready: true,
+      customer: matched.full_name,
+      current_balance: matched.current_balance,
+      credit_limit: matched.credit_limit,
+      tx_type: txType,
+      amount,
+      projected_balance: projectedBalance,
+      exceeds_limit: draft.exceeds_limit,
+      note: 'Preview prepared. Remind the owner to review and click Approve & Save to update Neon.',
+    }
+  }
+
+  if (toolName === 'prepare_new_customer') {
+    const fullName = String(args.full_name || '').trim()
+    const phone = String(args.phone_number || '').trim()
+    const creditLimit = Number(args.credit_limit || 20000)
+    if (!fullName) return { ok: false, error: 'Customer name is required.' }
+    const draft = {
+      intent: 'add_customer',
+      full_name: fullName,
+      phone_number: phone,
+      credit_limit: Number.isFinite(creditLimit) && creditLimit >= 500 ? creditLimit : 20000,
+      requires_confirmation: true,
+    }
+    state.pendingAction = { type: 'add_customer', data: draft }
+    return {
+      ok: true,
+      preview_ready: true,
+      full_name: draft.full_name,
+      phone_number: phone || null,
+      note: phone
+        ? 'New customer preview ready for owner confirmation.'
+        : 'Ask the owner to enter mobile number in the confirmation form.',
+    }
+  }
+
+  if (toolName === 'get_daily_report') {
+    return await generateDailyBusinessReport(db)
+  }
+
+  return { error: `Unknown tool: ${toolName}` }
+}
+
+function resolveContextCustomerFromHistory(history = [], customers = []) {
+  for (let i = history.length - 1; i >= 0; i--) {
+    const txt = String(history[i]?.text || history[i]?.content || '').toLowerCase()
+    if (!txt) continue
+    for (const c of customers) {
+      const full = c.full_name.toLowerCase()
+      const tokens = full.split(/\s+/).filter((t) => t.length >= 3)
+      if (txt.includes(full) || tokens.some((t) => new RegExp(`\\b${escapeRegex(t)}\\b`, 'i').test(txt))) {
+        return c
+      }
+    }
+  }
+  return null
+}
+
+function classifyAiStatusError(err) {
+  const status = Number(err?.status || err?.response?.status || 0)
+  const code = String(err?.code || err?.error?.code || '').toLowerCase()
+  const msg = String(err?.message || '').toLowerCase()
+  if (status === 429 || code.includes('insufficient_quota') || code.includes('credit_balance_exhausted') || msg.includes('429')) {
+    return 'openai_quota_exceeded'
+  }
+  if (status === 401 || status === 403) return 'openai_auth_error'
+  return 'openai_error'
+}
+
+export async function runShopManagerConversation(
+  db,
+  { message, history = [], language = 'auto' } = {},
+) {
+  const userMessage = String(message || '').trim()
+  if (!userMessage) throw new HttpError(422, 'message is required.')
+
+  const settings = getSettings()
+  const cleanHistory = (Array.isArray(history) ? history : [])
+    .slice(-10)
+    .filter((m) => m && ['user', 'assistant'].includes(m.role) && String(m.text || m.content || '').trim())
+    .map((m) => ({
+      role: m.role,
+      content: String(m.text || m.content).trim().slice(0, 1000),
+    }))
+
+  const systemPrompt =
+    'You are the Conversational AI Shop Manager for AL JANNAT Store (Pakistani retail store, PKR currency, Asia/Karachi timezone).\n' +
+    'You understand Urdu, Roman Urdu, English, and mixed-language natural speech seamlessly, including follow-up pronouns ("usne", "uska", "his", "woh").\n' +
+    'RULES:\n' +
+    '1. ALWAYS use the provided backend tools to read real Neon PostgreSQL customer, khata, credit, payment, ledger, and report data. NEVER invent numbers or customer names.\n' +
+    '2. This database currently stores customers, credit (udhaar), payments, ledger transactions, and ML/daily reports. It does NOT yet store item-level inventory/stock or store operating expenses — if asked about stock/expenses/profit-loss, honestly explain what is tracked vs not tracked instead of guessing.\n' +
+    '3. For any financial change (credit, payment, or adding a customer), call prepare_transaction_draft or prepare_new_customer. NEVER claim a transaction was saved before the owner clicks Approve & Save.\n' +
+    '4. NEVER guess customer identity, amount, or credit-vs-payment if unclear — ask a short, friendly clarifying question.\n' +
+    '5. Keep replies concise, warm, clear, and easy for a shop owner to read or listen to aloud (match the user’s language: Roman Urdu, Urdu, or English).'
+
+  const toolsUsed = []
+  const state = { pendingAction: null }
+
+  if (settings.openai_configured) {
+    try {
+      const client = getClient(settings.OPENAI_API_KEY)
+      const messages = [
+        { role: 'system', content: systemPrompt },
+        ...cleanHistory,
+        { role: 'user', content: userMessage },
+      ]
+
+      for (let step = 0; step < 4; step++) {
+        const resp = await client.chat.completions.create({
+          model: settings.OPENAI_TEXT_MODEL,
+          temperature: 0.2,
+          messages,
+          tools: SHOP_MANAGER_TOOLS,
+          tool_choice: 'auto',
+        })
+        const choice = resp.choices?.[0]?.message
+        if (!choice) break
+        messages.push(choice)
+
+        const toolCalls = choice.tool_calls || []
+        if (toolCalls.length === 0) {
+          const reply = String(choice.content || '').trim() || 'Done.'
+          await logAi(db, 'shop_manager', userMessage, reply, settings.OPENAI_TEXT_MODEL, 'success')
+          return {
+            reply,
+            mode: 'openai_tool_manager',
+            ai_status: 'openai_ok',
+            tools_used: toolsUsed,
+            action: state.pendingAction,
+            language,
+          }
+        }
+
+        for (const tc of toolCalls) {
+          const fnName = tc.function?.name
+          let fnArgs = {}
+          try {
+            fnArgs = JSON.parse(tc.function?.arguments || '{}')
+          } catch {
+            fnArgs = {}
+          }
+          toolsUsed.push(fnName)
+          const toolResult = await executeShopManagerTool(db, fnName, fnArgs, state)
+          messages.push({
+            role: 'tool',
+            tool_call_id: tc.id,
+            content: JSON.stringify(toolResult),
+          })
+        }
+      }
+    } catch (err) {
+      const aiStatus = classifyAiStatusError(err)
+      await logAi(db, 'shop_manager', userMessage, String(err?.message || err), settings.OPENAI_TEXT_MODEL, aiStatus)
+      return await buildShopManagerFallback(db, userMessage, cleanHistory, aiStatus, language)
+    }
+  }
+
+  return await buildShopManagerFallback(db, userMessage, cleanHistory, 'openai_key_missing', language)
+}
+
+async function buildShopManagerFallback(db, userMessage, history, aiStatus, language) {
+  const ctx = await buildSafeDbContext(db)
+  const { rows: custRows } = await db.query(`SELECT id, full_name, phone_number, credit_limit FROM customers ORDER BY id ASC`)
+  let resolvedCommand = userMessage
+
+  // Resolve pronoun follow-ups ("usne", "uska", "his", "her") from conversation history
+  const hasPronoun = /\b(usne|uska|uski|uske|unho|unhon|woh|his|her|him|them)\b/i.test(userMessage)
+  if (hasPronoun) {
+    const prevCust = resolveContextCustomerFromHistory(history, custRows)
+    if (prevCust) {
+      resolvedCommand = `${prevCust.full_name} ${userMessage}`
+    }
+  }
+
+  const parsed = await extractTransactionFromText(db, resolvedCommand, {
+    source: 'voice',
+    outputLanguage: language === 'auto' ? 'roman_urdu' : language,
+    preloadedCustomers: custRows,
+  })
+
+  if (parsed.intent === 'transaction_draft' && parsed.amount && !parsed.ambiguous) {
+    const cName = parsed.matched_customer?.full_name || parsed.customer_name_detected || 'Customer'
+    const typeText = parsed.tx_type === 'payment' ? 'Payment' : 'Udhaar (Credit)'
+    return {
+      reply: `${cName} ke liye Rs. ${Number(parsed.amount).toLocaleString('en-US')} ka ${typeText} preview tayyar hai. Meherbani farma kar niche Approve & Save dabayein.`,
+      mode: 'shop_manager_fallback',
+      ai_status: aiStatus,
+      tools_used: ['extractTransactionFromText'],
+      action: {
+        type: parsed.new_customer_required ? 'new_customer_required' : 'transaction_draft',
+        data: parsed,
+      },
+      language,
+    }
+  }
+
+  if (parsed.intent === 'add_customer' && parsed.customer_name_detected) {
+    return {
+      reply: `Naya customer "${parsed.customer_name_detected}" add karne ke liye form tayyar hai. Mobile number verify karke save karein.`,
+      mode: 'shop_manager_fallback',
+      ai_status: aiStatus,
+      tools_used: ['prepare_new_customer'],
+      action: { type: 'add_customer', data: parsed },
+      language,
+    }
+  }
+
+  const qLower = userMessage.toLowerCase()
+  if (/\b(inventory|stock|expenses?|profit|loss|purchase|purchases)\b/i.test(qLower)) {
+    return {
+      reply:
+        'AL JANNAT Store Smart Khaata database abhi customer udhaar, payments, balances, aur credit risk reports track karta hai. Item-level stock/inventory ya store expenses is database mein maujood nahi hain.',
+      mode: 'shop_manager_fallback',
+      ai_status: aiStatus,
+      tools_used: ['buildSafeDbContext'],
+      action: null,
+      language,
+    }
+  }
+
+  const answer = deterministicChatbotAnswer(resolvedCommand, ctx)
+  return {
+    reply: answer,
+    mode: 'shop_manager_fallback',
+    ai_status: aiStatus,
+    tools_used: ['buildSafeDbContext'],
+    action: null,
+    language,
+  }
+}

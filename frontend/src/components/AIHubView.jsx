@@ -11,6 +11,8 @@ import {
   AlertCircle,
   Loader2,
   RefreshCw,
+  Volume2,
+  VolumeX,
 } from 'lucide-react'
 import api, { formatApiError } from '../api/client'
 import { formatPKR } from '../utils/format'
@@ -114,16 +116,21 @@ export default function AIHubView({ customers, health, onRefresh }) {
     }
   }, [])
 
-  // Chatbot
+  // Conversational AI Shop Manager
   const [chatInput, setChatInput] = useState('')
   const [chatHistory, setChatHistory] = useState([
     {
       role: 'assistant',
-      text: 'Assalam-o-Alaikum! Main AL JANNAT Store ka AI Business Assistant hoon. Aaj ke udhaar, payments, ya kisi customer ka balance poochiye.',
+      text: 'Assalam-o-Alaikum! Main AL JANNAT Store ka Conversational AI Shop Manager hoon. Aaj ke udhaar, payments, customers, ya kisi bhi random sawal ko Urdu, Roman Urdu, ya English mein poochiye — ya bol kar entry banayein.',
       mode: 'system',
     },
   ])
   const [chatLoading, setChatLoading] = useState(false)
+  const [autoSpeakReply, setAutoSpeakReply] = useState(true)
+  const [mgrListening, setMgrListening] = useState(false)
+  const mgrRecRef = useRef(null)
+  const mgrAccRef = useRef(createSpeechAccumulator())
+  const mgrStoppedRef = useRef(true)
 
   // Voice pending new-customer session
   const [pendingVoiceSession, setPendingVoiceSession] = useState(null)
@@ -772,26 +779,123 @@ export default function AIHubView({ customers, health, onRefresh }) {
     }
   }
 
+  const speakReplyText = (text) => {
+    try {
+      if (typeof window === 'undefined' || !window.speechSynthesis || !text) return
+      window.speechSynthesis.cancel()
+      const clean = String(text).replace(/[*#`]/g, '').trim()
+      if (!clean) return
+      const utter = new SpeechSynthesisUtterance(clean)
+      const hasUrdu = /[\u0600-\u06FF]/.test(clean)
+      utter.lang = hasUrdu ? 'ur-PK' : 'en-PK'
+      utter.rate = 1.02
+      window.speechSynthesis.speak(utter)
+    } catch {
+      // Ignore speech synthesis errors on unsupported browsers
+    }
+  }
+
   const askChatbot = async (questionText) => {
     const q = (questionText || chatInput).trim()
-    if (!q) return
-    setChatHistory((prev) => [...prev, { role: 'user', text: q }])
+    if (!q || chatLoading) return
+    const nextHistory = [...chatHistory, { role: 'user', text: q }]
+    setChatHistory(nextHistory)
     if (!questionText) setChatInput('')
     setChatLoading(true)
+    const controller = new AbortController()
+    const abortTid = setTimeout(() => controller.abort(), 14000)
     try {
-      const res = await api.post('/api/ai/chatbot', { question: q })
+      const res = await api.post(
+        '/api/ai/shop-manager',
+        {
+          message: q,
+          history: chatHistory.slice(-10).map((m) => ({ role: m.role, text: m.text })),
+          language: voiceLanguage,
+        },
+        { timeout: 14000, signal: controller.signal },
+      )
+      const data = res.data
       setChatHistory((prev) => [
         ...prev,
-        { role: 'assistant', text: res.data.answer, mode: res.data.mode },
+        {
+          role: 'assistant',
+          text: data.reply,
+          mode: data.mode,
+          aiStatus: data.ai_status,
+          toolsUsed: data.tools_used,
+        },
       ])
+      if (autoSpeakReply && data.reply) {
+        speakReplyText(data.reply)
+      }
+      if (data.action?.data) {
+        populateDraft(data.action.data, 'text')
+      }
     } catch (err) {
       setChatHistory((prev) => [
         ...prev,
         { role: 'assistant', text: `Error: ${formatApiError(err)}`, mode: 'error' },
       ])
     } finally {
+      clearTimeout(abortTid)
       setChatLoading(false)
     }
+  }
+
+  const toggleManagerVoice = () => {
+    if (mgrListening) {
+      mgrStoppedRef.current = true
+      setMgrListening(false)
+      try {
+        mgrRecRef.current?.stop()
+      } catch {
+        // Ignore
+      }
+      return
+    }
+    const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition
+    if (!SpeechRec) {
+      setAiError('Browser speech recognition unavailable here. Please type your message or use Chrome/Edge.')
+      return
+    }
+    mgrAccRef.current.reset()
+    mgrStoppedRef.current = false
+    setMgrListening(true)
+
+    const startMgrRec = () => {
+      if (mgrStoppedRef.current) return
+      const rec = new SpeechRec()
+      rec.continuous = true
+      rec.interimResults = true
+      rec.lang = getSpeechRecognitionLang(voiceLanguage)
+      rec.onresult = (ev) => {
+        const txt = mgrAccRef.current.handleResultEvent(ev.results)
+        if (txt) setChatInput(txt)
+      }
+      rec.onerror = () => {}
+      rec.onend = () => {
+        mgrAccRef.current.commitSession()
+        mgrRecRef.current = null
+        if (!mgrStoppedRef.current) {
+          setTimeout(startMgrRec, 150)
+          return
+        }
+        const finalMsg = mgrAccRef.current.getFullTranscript()
+        setMgrListening(false)
+        if (finalMsg) {
+          setChatInput('')
+          void askChatbot(finalMsg)
+        }
+      }
+      try {
+        mgrRecRef.current = rec
+        rec.start()
+      } catch {
+        mgrStoppedRef.current = true
+        setMgrListening(false)
+      }
+    }
+    startMgrRec()
   }
 
   const fetchDailyReport = async () => {
@@ -1440,11 +1544,51 @@ export default function AIHubView({ customers, health, onRefresh }) {
 
       {/* Row 2: Chatbot + Daily AI Report */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        {/* Chatbot */}
-        <div className="saas-card p-6 flex flex-col h-[460px]">
-          <div className="flex items-center gap-2 mb-3">
-            <Bot className="w-5 h-5 text-[var(--accent-primary)]" />
-            <h2 className="text-base font-bold text-[var(--text-main)]">AI Business Chatbot</h2>
+        {/* Conversational AI Shop Manager */}
+        <div className="saas-card p-6 flex flex-col h-[480px]">
+          <div className="flex items-center justify-between gap-2 mb-3">
+            <div className="flex items-center gap-2">
+              <Bot className="w-5 h-5 text-[var(--accent-primary)]" />
+              <h2 className="text-base font-bold text-[var(--text-main)]">
+                Conversational AI Shop Manager
+              </h2>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  const next = !autoSpeakReply
+                  setAutoSpeakReply(next)
+                  if (!next && typeof window !== 'undefined' && window.speechSynthesis) {
+                    window.speechSynthesis.cancel()
+                  }
+                }}
+                title="Toggle spoken voice responses"
+                className={`text-[11px] px-2.5 py-1 rounded-full border inline-flex items-center gap-1 ${
+                  autoSpeakReply
+                    ? 'bg-[var(--bg-panel)] border-[var(--accent-primary)]/40 text-[var(--accent-primary)] font-semibold'
+                    : 'bg-[var(--bg-main)] border-[var(--border-color)] text-[var(--text-secondary)]'
+                }`}
+              >
+                {autoSpeakReply ? <Volume2 className="w-3 h-3" /> : <VolumeX className="w-3 h-3" />}
+                <span>{autoSpeakReply ? 'Voice On' : 'Muted'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  setChatHistory([
+                    {
+                      role: 'assistant',
+                      text: 'Assalam-o-Alaikum! Main AL JANNAT Store ka Conversational AI Shop Manager hoon. Poochiye ya bol kar entry banayein.',
+                      mode: 'system',
+                    },
+                  ])
+                }
+                className="text-[11px] px-2.5 py-1 rounded-full border border-[var(--border-color)] text-[var(--text-secondary)] hover:text-[var(--text-main)]"
+              >
+                Clear
+              </button>
+            </div>
           </div>
 
           <div className="flex flex-wrap gap-1.5 mb-3">
@@ -1472,14 +1616,24 @@ export default function AIHubView({ customers, health, onRefresh }) {
               >
                 <p className="whitespace-pre-wrap">{m.text}</p>
                 {m.mode && m.role === 'assistant' && (
-                  <span className="block text-[10px] text-[var(--text-secondary)] mt-1">
-                    Source: {m.mode}
-                  </span>
+                  <div className="flex items-center justify-between gap-2 mt-1 text-[10px] text-[var(--text-secondary)]">
+                    <span>
+                      {m.mode}
+                      {m.aiStatus === 'openai_quota_exceeded' ? ' • OpenAI 429 Quota' : ''}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => speakReplyText(m.text)}
+                      className="inline-flex items-center gap-0.5 text-[var(--accent-primary)] hover:underline"
+                    >
+                      <Volume2 className="w-3 h-3" /> Speak
+                    </button>
+                  </div>
                 )}
               </div>
             ))}
             {chatLoading && (
-              <p className="text-xs text-[var(--text-secondary)]">Querying verified database...</p>
+              <p className="text-xs text-[var(--text-secondary)]">AI Shop Manager is checking Neon database...</p>
             )}
           </div>
 
@@ -1488,18 +1642,32 @@ export default function AIHubView({ customers, health, onRefresh }) {
               e.preventDefault()
               askChatbot()
             }}
-            className="flex gap-2"
+            className="flex items-center gap-2"
           >
+            <button
+              type="button"
+              onClick={toggleManagerVoice}
+              disabled={chatLoading}
+              title={mgrListening ? 'Stop & send voice message' : 'Talk naturally to AI Shop Manager'}
+              className={`rounded-full px-3 py-2 text-xs font-semibold inline-flex items-center gap-1 shrink-0 border ${
+                mgrListening
+                  ? 'bg-[var(--warn-bg)] border-[var(--warn-border)] text-[var(--warn-text)]'
+                  : 'bg-[var(--bg-main)] border-[var(--border-color)] text-[var(--text-main)] hover:bg-[var(--bg-hover)]'
+              }`}
+            >
+              {mgrListening ? <Square className="w-3.5 h-3.5 fill-current" /> : <Mic className="w-3.5 h-3.5 text-[var(--accent-primary)]" />}
+              <span>{mgrListening ? 'Send' : 'Talk'}</span>
+            </button>
             <input
               value={chatInput}
               onChange={(e) => setChatInput(e.target.value)}
-              placeholder="Ask in Urdu, Roman Urdu or English..."
-              className="saas-input flex-1 rounded-full px-4 py-2 text-xs"
+              placeholder="Talk or type naturally in Urdu, Roman Urdu, English..."
+              className="saas-input flex-1 min-w-0 rounded-full px-4 py-2 text-xs"
             />
             <button
               type="submit"
               disabled={chatLoading}
-              className="btn-primary rounded-full px-4 py-2 text-xs flex items-center gap-1"
+              className="btn-primary rounded-full px-4 py-2 text-xs flex items-center gap-1 shrink-0"
             >
               <Send className="w-3.5 h-3.5" /> Ask
             </button>

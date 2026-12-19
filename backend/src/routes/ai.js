@@ -9,6 +9,7 @@ import {
   extractTransactionFromText,
   generateDailyBusinessReport,
   markPendingVoiceCompleted,
+  runShopManagerConversation,
   transcribeAndExtractVoice,
   transcribeVoiceOnly,
 } from '../services/aiService.js'
@@ -114,6 +115,19 @@ export function registerAiRoutes(router, db) {
     const body = await parseJsonBody(req)
     const question = validateTextIn(body, 'question')
     return { status: 200, body: await answerBusinessChatbot(db, question) }
+  })
+
+  router.post('/api/ai/shop-manager', async (req) => {
+    const body = await parseJsonBody(req)
+    const message = validateTextIn(body, 'message')
+    return {
+      status: 200,
+      body: await runShopManagerConversation(db, {
+        message,
+        history: Array.isArray(body.history) ? body.history : [],
+        language: body.language || 'auto',
+      }),
+    }
   })
 
   router.get('/api/ai/daily-report', async () => {
