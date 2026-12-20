@@ -17,8 +17,33 @@ const FATAL_SPEECH_ERRORS = new Set([
 
 export function getSpeechRecognitionLang(voiceLanguage) {
   const mode = String(voiceLanguage || 'roman_urdu').toLowerCase()
-  if (mode === 'urdu') return 'ur-PK'
-  return 'en-PK'
+  if (mode === 'english') return 'en-PK'
+  // Spoken Roman Urdu is spoken Urdu; iOS Safari & Android Chrome require 'ur-PK'
+  // (using 'en-PK' forces English acoustic models and garbles Urdu words like khate/hazaar/udhaar).
+  return 'ur-PK'
+}
+
+export function detectMobileDeviceInfo(ua = typeof navigator !== 'undefined' ? navigator.userAgent : '') {
+  const s = String(ua || '')
+  const isIos = /iPhone|iPad|iPod/i.test(s)
+  const isAndroid = /Android/i.test(s)
+  const isSafari = /Safari/i.test(s) && !/Chrome|CriOS|FxiOS|EdgiOS/i.test(s)
+  const isChrome = /Chrome|CriOS/i.test(s)
+  const deviceLabel = isIos
+    ? isSafari
+      ? 'iPhone Safari'
+      : 'iOS Browser'
+    : isAndroid
+      ? isChrome
+        ? 'Android Chrome'
+        : 'Android Browser'
+      : 'Desktop Browser'
+  return {
+    deviceLabel,
+    isMobile: isIos || isAndroid,
+    isIosSafari: isIos && isSafari,
+    isAndroidChrome: isAndroid && isChrome,
+  }
 }
 
 export function shouldRestartSpeechRecognition(errorCode, userStopped = false) {
@@ -125,7 +150,7 @@ export function createSpeechAccumulator() {
         sessionFinal = ''
       }
       if (sessionInterim) {
-        // Preserve trailing interim words only when the session ends before marking isFinal
+        // Preserve trailing interim words if the browser ended the session before marking isFinal
         committed = appendUniqueSegment(committed, sessionInterim)
         sessionInterim = ''
       }

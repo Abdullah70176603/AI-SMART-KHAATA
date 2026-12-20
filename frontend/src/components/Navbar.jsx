@@ -1,4 +1,4 @@
-import React, { useState } from 'react'
+import React, { useState, useEffect } from 'react'
 import api from '../api/client'
 import {
   LayoutDashboard,
@@ -62,6 +62,25 @@ export default function Navbar({
     onCloseMobile()
   }
 
+  const [quotaExhaustedClient, setQuotaExhaustedClient] = useState(() => {
+    try {
+      return Number(sessionStorage.getItem('aj_openai_stt_cooldown_until') || 0) > Date.now()
+    } catch {
+      return false
+    }
+  })
+
+  useEffect(() => {
+    const onQuota = (e) => {
+      setQuotaExhaustedClient(Boolean(e?.detail?.exhausted))
+    }
+    window.addEventListener('aj-openai-quota-status', onQuota)
+    return () => window.removeEventListener('aj-openai-quota-status', onQuota)
+  }, [])
+
+  const effectiveQuotaExhausted =
+    Boolean(health?.openai_quota_exhausted || quotaExhaustedClient) && !health?.groq_configured
+
   return (
     <>
       {/* Desktop Left Sidebar */}
@@ -123,6 +142,10 @@ export default function Navbar({
             {!health ? (
               <span className="inline-flex items-center gap-1 font-semibold text-[var(--text-secondary)]">
                 Checking...
+              </span>
+            ) : effectiveQuotaExhausted ? (
+              <span className="inline-flex items-center gap-1 font-semibold text-[var(--warn-text)]" title="OpenAI credits exhausted — using browser speech fallback">
+                <AlertTriangle className="w-3.5 h-3.5" /> Quota Exhausted
               </span>
             ) : health.openai_configured || health.groq_configured ? (
               <span className="inline-flex items-center gap-1 font-semibold text-[var(--success-text)]">

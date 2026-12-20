@@ -18,6 +18,7 @@ import api, { formatApiError } from '../api/client'
 import { formatPKR } from '../utils/format'
 import {
   createSpeechAccumulator,
+  detectMobileDeviceInfo,
   getSpeechRecognitionLang,
   processVoiceWithFallback,
   shouldRestartSpeechRecognition,
@@ -68,6 +69,11 @@ export default function AIHubView({ customers, health, onRefresh }) {
   const [recognizedText, setRecognizedText] = useState('')
   const [liveInterimText, setLiveInterimText] = useState('')
   const [sttLatencyMs, setSttLatencyMs] = useState(null)
+  const [voiceDiagnostics, setVoiceDiagnostics] = useState(null)
+  const isVoiceDebugMode = Boolean(
+    import.meta.env.DEV ||
+      (typeof window !== 'undefined' && window.location.search.includes('debugVoice=1')),
+  )
   const mediaRecorderRef = useRef(null)
   const micStreamRef = useRef(null)
   const speechRecRef = useRef(null)
@@ -276,9 +282,17 @@ export default function AIHubView({ customers, health, onRefresh }) {
     setVoiceBusy(true)
     const noServerSttConfigured =
       health !== null && !health.openai_configured && !health.groq_configured
-    const skipOpenAi = noServerSttConfigured || Date.now() < openAiSttCooldownUntilRef.current
+    const serverQuotaKnownExhausted =
+      Boolean(health?.openai_quota_exhausted) && !health?.groq_configured
+    const skipOpenAi =
+      noServerSttConfigured ||
+      serverQuotaKnownExhausted ||
+      Date.now() < openAiSttCooldownUntilRef.current
     const hasValidBrowserTranscript = cleanBrowserText.length >= 2
     const preferBrowserImmediate = false
+    const devInfo = detectMobileDeviceInfo()
+    let capturedSttStatus = skipOpenAi ? (serverQuotaKnownExhausted ? 429 : null) : null
+    let capturedSttErrCat = skipOpenAi ? (serverQuotaKnownExhausted ? 'quota_exhausted_cached' : 'no_server_key') : 'none'
     setProcessingStage('Processing speech...')
     try {
       const outcome = await processVoiceWithFallback({
@@ -296,6 +310,7 @@ export default function AIHubView({ customers, health, onRefresh }) {
           } catch {
             // Ignore
           }
+          window.dispatchEvent(new CustomEvent('aj-openai-quota-status', { detail: { exhausted: true } }))
         },
         uploadStt: async (fileBlob, fname, lang) => {
           const sttTimeoutMs = hasValidBrowserTranscript ? 8000 : 18000
@@ -309,7 +324,20 @@ export default function AIHubView({ customers, health, onRefresh }) {
               timeout: sttTimeoutMs,
               signal: controller.signal,
             })
+            capturedSttStatus = res.status || 200
+            capturedSttErrCat = 'none'
             return res.data
+          } catch (uploadErr) {
+            capturedSttStatus = Number(uploadErr?.response?.status || 0) || null
+            capturedSttErrCat =
+              uploadErr?.name === 'AbortError' || uploadErr?.code === 'ERR_CANCELED'
+                ? 'timeout_or_aborted'
+                : capturedSttStatus === 429
+                  ? 'quota_or_rate_limit'
+                  : capturedSttStatus
+                    ? `http_${capturedSttStatus}`
+                    : 'network_error'
+            throw uploadErr
           } finally {
             clearTimeout(abortTid)
           }
@@ -334,7 +362,22 @@ export default function AIHubView({ customers, health, onRefresh }) {
       const finalTranscript = outcome.transcript || cleanBrowserText || ''
       setRecognizedText(finalTranscript)
       setSttLatencyMs(outcome.sttLatencyMs)
-      if (!finalTranscript || outcome.draft?.intent === 'unclear_intent') {
+      if (isVoiceDebugMode) {
+        const diag = {
+          device: devInfo.deviceLabel,
+          selectedLanguage: voiceLanguage,
+          recognitionLang: getSpeechRecognitionLang(voiceLanguage),
+          recognitionEngine: outcome.source,
+          audioMimeType: blob?.type || preferredMimeRef.current || 'none',
+          audioDurationSec: recordingSeconds,
+          transcriptSource: outcome.source,
+          sttHttpStatus: capturedSttStatus,
+          sttErrorCategory: capturedSttErrCat,
+        }
+        setVoiceDiagnostics(diag)
+        console.debug('[VoiceDebug]', diag)
+      }
+      if (!finalTranscript || finalTranscript.trim().length < 2 || outcome.draft?.intent === 'unclear_intent') {
         showTemporarySttNotice('Could not understand clearly. Please repeat.', 4000)
       } else {
         showTemporarySttNotice('Voice understood.', 3000)
@@ -343,6 +386,21 @@ export default function AIHubView({ customers, health, onRefresh }) {
         populateDraft(outcome.draft, 'voice')
       }
     } catch (err) {
+      if (isVoiceDebugMode) {
+        const diag = {
+          device: devInfo.deviceLabel,
+          selectedLanguage: voiceLanguage,
+          recognitionLang: getSpeechRecognitionLang(voiceLanguage),
+          recognitionEngine: 'failed',
+          audioMimeType: blob?.type || preferredMimeRef.current || 'none',
+          audioDurationSec: recordingSeconds,
+          transcriptSource: cleanBrowserText ? 'browser_partial' : 'none',
+          sttHttpStatus: capturedSttStatus,
+          sttErrorCategory: capturedSttErrCat || 'failed',
+        }
+        setVoiceDiagnostics(diag)
+        console.debug('[VoiceDebug]', diag)
+      }
       const preserved = err?.capturedTranscript || cleanBrowserText
       if (preserved) {
         setRecognizedText(preserved)
@@ -351,7 +409,7 @@ export default function AIHubView({ customers, health, onRefresh }) {
       const stagePrefix =
         err?.stage === 'parsing'
           ? 'Parsing failed: '
-          : 'Transcription failed: '
+          : 'Recognition failed: '
       setAiError(`${stagePrefix}${rawMsg}`)
     } finally {
       setProcessingStage('')
@@ -593,7 +651,14 @@ export default function AIHubView({ customers, health, onRefresh }) {
             resolve()
           }
           speechEndResolveRef.current = finish
-          const tid = setTimeout(finish, speechWaitMs)
+          const tid = setTimeout(() => {
+            try {
+              activeRec.abort()
+            } catch {
+              // Ignore
+            }
+            finish()
+          }, speechWaitMs)
           try {
             activeRec.stop()
           } catch {
@@ -1169,6 +1234,15 @@ export default function AIHubView({ customers, health, onRefresh }) {
                 <p className="text-[11px] text-[var(--warn-text)] bg-[var(--warn-bg)] border border-[var(--warn-border)] rounded-lg px-2.5 py-1.5">
                   {sttNotice}
                 </p>
+              )}
+              {isVoiceDebugMode && voiceDiagnostics && (
+                <div className="rounded-lg border border-[var(--border-color)] bg-[var(--bg-card)] px-2.5 py-2 text-[10px] font-mono text-[var(--text-secondary)] space-y-0.5">
+                  <div className="font-bold text-[var(--text-main)]">Voice Diagnostics (Dev)</div>
+                  <div>Device: {voiceDiagnostics.device} | Lang: {voiceDiagnostics.selectedLanguage} ({voiceDiagnostics.recognitionLang})</div>
+                  <div>Engine: {voiceDiagnostics.recognitionEngine} | Source: {voiceDiagnostics.transcriptSource}</div>
+                  <div>MIME: {voiceDiagnostics.audioMimeType} | Duration: {voiceDiagnostics.audioDurationSec}s</div>
+                  <div>STT HTTP: {voiceDiagnostics.sttHttpStatus ?? 'n/a'} | Error: {voiceDiagnostics.sttErrorCategory}</div>
+                </div>
               )}
             </div>
 

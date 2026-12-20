@@ -1,5 +1,6 @@
 import http from 'node:http'
 import { getSettings } from './config.js'
+import { getOpenAiQuotaState } from './services/aiService.js'
 import { applyCors, HttpError, PureRouter, sendJson } from './http/router.js'
 import { registerAiRoutes } from './routes/ai.js'
 import { registerCustomerRoutes } from './routes/customers.js'
@@ -22,6 +23,7 @@ export function createRequestHandler(db) {
 
   router.get('/api/health', async () => {
     const s = getSettings()
+    const quota = getOpenAiQuotaState()
     return {
       status: 200,
       body: {
@@ -31,9 +33,17 @@ export function createRequestHandler(db) {
         currency: 'PKR (Rs.)',
         database_configured: Boolean(s.DATABASE_URL),
         openai_configured: s.openai_configured,
+        openai_quota_exhausted: quota.exhausted,
         groq_configured: s.groq_configured,
         ultramsg_configured: s.ultramsg_configured,
         stt_provider: s.stt_provider,
+        stt_status: s.groq_configured
+          ? 'groq_active'
+          : !s.openai_configured
+            ? 'key_missing'
+            : quota.exhausted
+              ? 'quota_exhausted'
+              : 'openai_active',
       },
     }
   })

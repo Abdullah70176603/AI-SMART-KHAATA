@@ -8,6 +8,7 @@ import {
   extractReceiptFromImage,
   extractTransactionFromText,
   generateDailyBusinessReport,
+  getOpenAiQuotaState,
   markPendingVoiceCompleted,
   runShopManagerConversation,
   transcribeAndExtractVoice,
@@ -18,12 +19,23 @@ import { validateTextIn } from '../validators.js'
 export function registerAiRoutes(router, db) {
   router.get('/api/ai/status', async () => {
     const s = getSettings()
+    const quota = getOpenAiQuotaState()
+    const sttStatus = s.groq_configured
+      ? 'groq_active'
+      : !s.openai_configured
+        ? 'key_missing'
+        : quota.exhausted
+          ? 'quota_exhausted'
+          : 'openai_active'
     return {
       status: 200,
       body: {
         openai_configured: s.openai_configured,
+        openai_quota_exhausted: quota.exhausted,
+        openai_quota_code: quota.code,
         groq_configured: s.groq_configured,
         stt_provider: s.stt_provider,
+        stt_status: sttStatus,
         text_model: s.OPENAI_TEXT_MODEL,
         vision_model: s.OPENAI_VISION_MODEL,
         stt_model: s.groq_configured ? s.GROQ_STT_MODEL : s.OPENAI_STT_MODEL,

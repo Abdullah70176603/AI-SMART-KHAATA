@@ -1289,7 +1289,7 @@ test('Direct OpenAI STT fetch returns fast clear errors (missing key 503, auth 5
 test('Complete voice-to-database pipeline: OpenAI 429 fallback to Browser Speech, credit/payment writes, idempotency, and all 8 command intents', async () => {
   assert.equal(getSpeechRecognitionLang('urdu'), 'ur-PK')
   assert.equal(getSpeechRecognitionLang('english'), 'en-PK')
-  assert.equal(getSpeechRecognitionLang('roman_urdu'), 'en-PK')
+  assert.equal(getSpeechRecognitionLang('roman_urdu'), 'ur-PK')
   assert.equal(shouldFallbackToBrowserSpeech({ response: { status: 429 } }), true)
   assert.equal(shouldFallbackToBrowserSpeech({ response: { status: 503 } }), true)
   assert.equal(shouldFallbackToBrowserSpeech({ response: { status: 504 } }), true)
@@ -2417,6 +2417,77 @@ test('Mobile voice number conversion: full Urdu/Roman-Urdu/mixed number table & 
     assert.equal(c4.amount, null)
     assert.equal(c4.requires_confirmation, false)
   } finally {
+    await srv.close()
+  }
+})
+
+test('Mobile ur-PK SpeechRecognition output: Urdu-script variants, diacritics, Roman-Urdu transliteration, and interim isolation', async () => {
+  const { detectMobileDeviceInfo } = await import('../../frontend/src/utils/voiceFallback.js')
+
+  assert.equal(
+    detectMobileDeviceInfo('Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1').deviceLabel,
+    'iPhone Safari',
+  )
+  assert.equal(
+    detectMobileDeviceInfo('Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Mobile Safari/537.36').deviceLabel,
+    'Android Chrome',
+  )
+
+  // getFinalTranscript() must return ONLY isFinal words, never trailing interim noise
+  const acc = createSpeechAccumulator()
+  acc.handleResultEvent([
+    { 0: { transcript: 'احمد کا ٹوٹل بیلنس بتاؤ' }, isFinal: true },
+    { 0: { transcript: 'noise trailing' }, isFinal: false },
+  ])
+  assert.equal(acc.getFinalTranscript(), 'احمد کا ٹوٹل بیلنس بتاؤ')
+
+  const prevOpenAI = process.env.OPENAI_API_KEY
+  process.env.OPENAI_API_KEY = ''
+  const srv = await startTestServer()
+  try {
+    const parse = async (command) => {
+      const res = await fetch(`${srv.baseUrl}/api/ai/parse-text`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ command, output_language: 'roman_urdu', source: 'voice' }),
+      })
+      assert.equal(res.status, 200)
+      return res.json()
+    }
+
+    // 1. "عمید کا ٹوٹل بالنس بتاؤ" (ur-PK acoustic output for "Ahmed ka total balance batao")
+    const u1 = await parse('عمید کا ٹوٹل بالنس بتاؤ')
+    assert.equal(u1.intent, 'balance_query')
+    assert.equal(u1.customer_name_detected, 'Ahmed')
+
+    // 2. "آکیب کو ایک ہزار روپے اُدھار دو۔" (with diacritics + phonetic آکیب)
+    const u2 = await parse('آکیب کو ایک ہزار روپے اُدھار دو۔')
+    assert.equal(u2.intent, 'transaction_draft')
+    assert.equal(u2.tx_type, 'credit')
+    assert.equal(u2.amount, 1000)
+    assert.equal(u2.matched_customer?.full_name, 'Aqib')
+    assert.ok(u2.formatted_transcript && !/[\u0600-\u06FF]/.test(u2.formatted_transcript))
+
+    // 3. "شامیر نے دو ہزار واپس کیئے"
+    const u3 = await parse('شامیر نے دو ہزار واپس کیئے')
+    assert.equal(u3.intent, 'transaction_draft')
+    assert.equal(u3.tx_type, 'payment')
+    assert.equal(u3.amount, 2000)
+    assert.equal(u3.matched_customer?.full_name, 'Shahmeer')
+
+    // 4. "علی کے کھاتے میں پندرہ سو ایڈ کرو۔"
+    const u4 = await parse('علی کے کھاتے میں پندرہ سو ایڈ کرو۔')
+    assert.equal(u4.intent, 'transaction_draft')
+    assert.equal(u4.tx_type, 'credit')
+    assert.equal(u4.amount, 1500)
+    assert.equal(u4.customer_name_detected, 'Ali')
+
+    // 5. "آج کتنا ادھار دیا؟"
+    const u5 = await parse('آج کتنا ادھار دیا؟')
+    assert.equal(u5.intent, 'store_query')
+    assert.equal(u5.action_data?.scope, 'today_credit')
+  } finally {
+    process.env.OPENAI_API_KEY = prevOpenAI ?? ''
     await srv.close()
   }
 })

@@ -41,14 +41,19 @@ function getClient(apiKey) {
 const URDU_NAME_ALIASES = {
   'شاہ میر': 'shahmeer',
   'شاہمیر': 'shahmeer',
+  'شامیر': 'shahmeer',
   'شہیر': 'shahmeer',
   'عاقب': 'aqib',
   'آقب': 'aqib',
+  'آکیب': 'aqib',
+  'عقیب': 'aqib',
   'عمار': 'ammar',
   'حسن': 'hassan',
   'صالح': 'saleh',
   'علی': 'ali',
   'احمد': 'ahmed',
+  'عمید': 'ahmed',
+  'احماد': 'ahmed',
   'انس': 'anas',
   'عبداللہ حسن': 'abdullah hasan',
   'عبداللہ': 'abdullah',
@@ -178,8 +183,85 @@ export function normalizeVoiceTranscript(text) {
   return out
 }
 
+const URDU_TO_ROMAN_PHRASES = [
+  ['پانچ سو', 'paanch sau'],
+  ['پندرہ سو', 'pandrah sau'],
+  ['ایک ہزار', 'aik hazar'],
+  ['دو ہزار', 'do hazar'],
+  ['تین ہزار', 'teen hazar'],
+  ['ڈیڑھ ہزار', 'dedh hazar'],
+  ['ڈھائی ہزار', 'dhai hazar'],
+  ['ایک لاکھ', 'aik lakh'],
+  ['روپے', 'rupay'],
+  ['ادھار', 'udhaar'],
+  ['کھاتے میں', 'khate mein'],
+  ['کھاتہ', 'khata'],
+  ['ایڈ کرو', 'add karo'],
+  ['ایڈ کر دو', 'add kar do'],
+  ['واپس کیے', 'wapis kiye'],
+  ['واپس کیئے', 'wapis kiye'],
+  ['واپس', 'wapis'],
+  ['جمع کروائے', 'jama karwaye'],
+  ['جمع', 'jama'],
+  ['بیلنس', 'balance'],
+  ['بالنس', 'balance'],
+  ['ٹوٹل', 'total'],
+  ['کتنا ہے', 'kitna hai'],
+  ['کتنا', 'kitna'],
+  ['کتنی', 'kitni'],
+  ['بتاؤ', 'batao'],
+  ['آج', 'aaj'],
+  ['دیا', 'diya'],
+  ['دیے', 'diye'],
+  ['پیمنٹ', 'payment'],
+  ['موصول ہوئی', 'receive hui'],
+  ['کا', 'ka'],
+  ['کے', 'ke'],
+  ['کی', 'ki'],
+  ['کو', 'ko'],
+  ['نے', 'ne'],
+  ['دو', 'do'],
+  ['۔', '.'],
+  ['؟', '?'],
+  ['،', ','],
+]
+
+export function transliterateUrduToRoman(text) {
+  let out = String(text || '').replace(/[\u064B-\u065F\u0670]/g, '')
+  for (const [urdu, roman] of Object.entries(URDU_NAME_ALIASES)) {
+    if (out.includes(urdu)) {
+      const titled = roman
+        .split(' ')
+        .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+        .join(' ')
+      out = out.split(urdu).join(titled)
+    }
+  }
+  for (const [urdu, roman] of URDU_TO_ROMAN_PHRASES) {
+    if (out.includes(urdu)) {
+      out = out.split(urdu).join(roman)
+    }
+  }
+  return normalizeVoiceTranscript(out)
+}
+
+let openAiQuotaState = { exhausted: false, code: null, updatedAt: 0 }
+
+export function markOpenAiQuotaExhausted(exhausted, code = null) {
+  openAiQuotaState = {
+    exhausted: Boolean(exhausted),
+    code: exhausted ? code || 'credit_balance_exhausted' : null,
+    updatedAt: Date.now(),
+  }
+}
+
+export function getOpenAiQuotaState() {
+  return { ...openAiQuotaState }
+}
+
 function normalizeDigits(text) {
   return String(text || '')
+    .replace(/[\u064B-\u065F\u0670]/g, '')
     .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
     .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
 }
@@ -464,10 +546,14 @@ export async function ruleParseCommand(db, text, preloadedCustomers = null) {
       .replace(/^\s*(?:yaar|yar|bhai|janu|zara|please|ok|acha|suno)\s+/i, '')
       .trim()
     const nameHint = strippedRaw.match(
-      /^\s*([A-Za-z\u0600-\u06FF]+(?:\s+[A-Za-z\u0600-\u06FF]+)?)(?:\s*,\s*|\s+(?:ka|ke|ki|ko|ne|کا|کے|کی|کو|نے)\b)/i,
+      /^\s*([A-Za-z\u0600-\u06FF]+(?:\s+[A-Za-z\u0600-\u06FF]+)?)(?:\s*,\s*|\s+(?:ka|ke|ki|ko|ne|کا|کے|کی|کو|نے)(?=\s|$|[,.!?؛۔]))/i,
     )
     if (nameHint) {
-      detectedName = nameHint[1].trim()
+      const rawHint = nameHint[1].trim()
+      const alias = URDU_NAME_ALIASES[rawHint]
+      detectedName = alias
+        ? alias.split(' ').map((w) => w.charAt(0).toUpperCase() + w.slice(1)).join(' ')
+        : rawHint
     } else {
       const engHint = strippedRaw.match(
         /\b(?:to|for|does)\s+([A-Za-z][A-Za-z\s'-]{1,40}?)(?:'s)?\s+(?:account|khata|owe|balance)\b/i,
@@ -488,10 +574,10 @@ export async function ruleParseCommand(db, text, preloadedCustomers = null) {
 
   const hasCreditWord =
     /\b(udhaar|udhar|credit|add|borrow|khata|khate)\b/i.test(lower) ||
-    ['ادھار', 'شامل'].some((w) => lower.includes(w))
+    ['ادھار', 'شامل', 'ایڈ', 'کھاتے', 'کھاتہ', 'کریڈٹ'].some((w) => lower.includes(w))
   const hasPaymentWord =
     /\b(payment|pay|paid|diye|diya|wapas|jama|karwaye|kiye|receive|received|clear|di hain|kar di|bheje)\b/i.test(lower) ||
-    ['پیمنٹ', 'دیے', 'دیا', 'جمع', 'واپس'].some((w) => lower.includes(w))
+    ['پیمنٹ', 'دیے', 'دیا', 'جمع', 'واپس', 'کیئے', 'وصول'].some((w) => lower.includes(w))
 
   // 1. Add Customer command (when no transaction amount is spoken)
   const isAddCustomer =
@@ -599,15 +685,15 @@ export async function ruleParseCommand(db, text, preloadedCustomers = null) {
   const hasQuestionCue =
     /\b(balance|batao|bataiye|kitna|kitne|kitni|baqi|baki|hisaab|hisab|total|how much|owe|owes|remaining|check|dekhna)\b/i.test(lower) ||
     raw.includes('?') ||
-    ['بیلنس', 'حساب', 'کتنا', 'کتنے', 'کتنی', 'باقی', 'بتاؤ'].some((w) => lower.includes(w))
+    ['بیلنس', 'بالنس', 'حساب', 'کتنا', 'کتنے', 'کتنی', 'باقی', 'بتاؤ', 'ٹوٹل'].some((w) => lower.includes(w))
 
   const hasStoreTimeCue =
     /\b(aaj|today|is month|this month|mahine)\b/i.test(lower) ||
     ['آج', 'اس مہینے'].some((w) => raw.includes(w))
 
   if (hasQuestionCue && hasStoreTimeCue && amount === null && !matched && !detectedName) {
-    const isPaymentStoreQ = /\b(payment|payments|receive|received|jama|wapas|wapis|موصول)\b/i.test(lower)
-    const isCreditStoreQ = /\b(udhaar|udhar|credit|ادھار)\b/i.test(lower)
+    const isPaymentStoreQ = /(?:\b(?:payment|payments|receive|received|jama|wapas|wapis)\b|موصول|پیمنٹ|وصول)/i.test(lower)
+    const isCreditStoreQ = /(?:\b(?:udhaar|udhar|credit)\b|ادھار)/i.test(lower)
     const scope = isPaymentStoreQ && !isCreditStoreQ
       ? 'today_payments'
       : isCreditStoreQ && !isPaymentStoreQ
@@ -1067,6 +1153,9 @@ export async function extractTransactionFromText(
         (localParsed.amount !== null || localParsed.intent === 'balance_query')))
 
   if (!settings.openai_configured || clearlyResolvedLocally) {
+    if (outputLanguage === 'roman_urdu' && hasUrduScript && !localParsed.formatted_transcript) {
+      localParsed.formatted_transcript = transliterateUrduToRoman(text)
+    }
     await hydrateIntentActionData(db, localParsed, customers)
     if (source === 'voice') {
       await Promise.all([
@@ -1166,7 +1255,14 @@ export async function extractTransactionFromText(
     }
     return result
   } catch (err) {
-    localParsed.openai_fallback_reason = String(err?.message || err).slice(0, 200)
+    const errMsg = String(err?.message || err)
+    if (err?.status === 429 && (errMsg.toLowerCase().includes('credit') || errMsg.toLowerCase().includes('quota'))) {
+      markOpenAiQuotaExhausted(true, 'credit_balance_exhausted')
+    }
+    localParsed.openai_fallback_reason = errMsg.slice(0, 200)
+    if (outputLanguage === 'roman_urdu' && hasUrduScript) {
+      localParsed.formatted_transcript = transliterateUrduToRoman(text)
+    }
     await hydrateIntentActionData(db, localParsed, customers)
     if (source === 'voice') {
       await Promise.all([
@@ -1333,6 +1429,7 @@ async function runStt(db, audioBuffer, filename, outputLanguage = 'roman_urdu', 
             prompt: sttPrompt,
             timeoutMs: 14000,
           })
+          markOpenAiQuotaExhausted(false)
         } catch (primaryErr) {
           const status = Number(primaryErr?.status || 0)
           if (status === 401 || status === 403) {
@@ -1343,6 +1440,9 @@ async function runStt(db, audioBuffer, filename, outputLanguage = 'roman_urdu', 
           }
           if (status === 429) {
             const code = String(primaryErr?.code || '').toLowerCase()
+            if (code === 'insufficient_quota' || code === 'credit_balance_exhausted' || String(primaryErr?.message || '').toLowerCase().includes('credit')) {
+              markOpenAiQuotaExhausted(true, code || 'credit_balance_exhausted')
+            }
             const detailMsg =
               code === 'insufficient_quota'
                 ? 'OpenAI API quota/billing exceeded (insufficient_quota). Please add credits or replace OPENAI_API_KEY in Vercel environment variables.'
