@@ -178,6 +178,7 @@ export function normalizeVoiceTranscript(text) {
   out = out
     .replace(/\b(wapas|waapis|vapas)\b/gi, 'wapis')
     .replace(/\b(udar|udhar)\b/gi, 'udhaar')
+    .replace(/\b(kehte|kata)\s+(mein|me)\b/gi, 'khate $2')
     .replace(/\s+/g, ' ')
     .trim()
   return out

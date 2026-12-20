@@ -264,9 +264,11 @@ export async function processVoiceWithFallback({
     const reasonTag = status ? `HTTP ${status}` : 'timeout'
 
     if (!fallbackText) {
-      const detail = err?.response?.data?.detail || err?.message || reasonTag
+      const detail = isQuotaExhaustedError(err)
+        ? 'OpenAI voice credits are exhausted.'
+        : err?.response?.data?.detail || err?.message || reasonTag
       const e = new Error(
-        `${detail} Browser speech recognition did not capture speech (use Chrome/Edge mic or type your command in the box).`,
+        `${detail} Browser speech recognition did not capture speech — please tap Record Voice and speak again, or type your command above.`,
       )
       e.noTranscript = true
       e.stage = 'transcription'

@@ -81,6 +81,7 @@ export default function AIHubView({ customers, health, onRefresh }) {
   const speechRestartTimerRef = useRef(null)
   const speechStartingRef = useRef(false)
   const speechCanRestartRef = useRef(true)
+  const speechLangOverrideRef = useRef(null)
   const speechEndResolveRef = useRef(null)
   const recorderStopResolveRef = useRef(null)
   const userStoppedRef = useRef(true)
@@ -486,7 +487,8 @@ export default function AIHubView({ customers, health, onRefresh }) {
     rec.continuous = true
     rec.interimResults = true
     rec.maxAlternatives = 1
-    rec.lang = getSpeechRecognitionLang(voiceLanguage)
+    const targetLang = speechLangOverrideRef.current || getSpeechRecognitionLang(voiceLanguage)
+    rec.lang = targetLang
 
     rec.onstart = () => {
       speechStartingRef.current = false
@@ -500,6 +502,18 @@ export default function AIHubView({ customers, health, onRefresh }) {
     rec.onerror = (ev) => {
       const code = String(ev?.error || '').toLowerCase()
       speechStartingRef.current = false
+      // iOS Safari frequently rejects 'ur-PK' with 'language-not-supported';
+      // automatically step down to 'en-IN' -> 'en-PK' instead of killing mic capture.
+      if (code === 'language-not-supported') {
+        if (targetLang === 'ur-PK') {
+          speechLangOverrideRef.current = 'en-IN'
+          return
+        }
+        if (targetLang === 'en-IN') {
+          speechLangOverrideRef.current = 'en-PK'
+          return
+        }
+      }
       if (!shouldRestartSpeechRecognition(code, userStoppedRef.current)) {
         speechCanRestartRef.current = false
         if (code === 'not-allowed' || code === 'service-not-allowed') {
@@ -553,6 +567,7 @@ export default function AIHubView({ customers, health, onRefresh }) {
     setSttNotice('')
     setLiveInterimText('')
     speechAccRef.current.reset()
+    speechLangOverrideRef.current = null
     userStoppedRef.current = false
     recordingActiveRef.current = true
     speechCanRestartRef.current = true
