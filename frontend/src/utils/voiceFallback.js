@@ -65,13 +65,30 @@ function appendUniqueSegment(baseText, nextSegment) {
   if (!base) return next
   const lowerBase = base.toLowerCase()
   const lowerNext = next.toLowerCase()
-  if (lowerBase.endsWith(lowerNext)) return base
+  if (lowerBase.endsWith(lowerNext) || (lowerNext.length >= 6 && lowerBase.includes(lowerNext))) {
+    return base
+  }
+  // Android Chrome cumulative results often resend the full prefix in the new segment
+  if (lowerNext.startsWith(lowerBase)) {
+    return next
+  }
+  // Deduplicate word-level boundary overlap across mobile SpeechRecognition restarts
+  const baseWords = base.split(/\s+/)
+  const nextWords = next.split(/\s+/)
+  const maxOverlap = Math.min(baseWords.length, nextWords.length, 6)
+  for (let k = maxOverlap; k >= 1; k--) {
+    const tail = baseWords.slice(-k).join(' ').toLowerCase()
+    const head = nextWords.slice(0, k).join(' ').toLowerCase()
+    if (tail === head) {
+      return [...baseWords, ...nextWords.slice(k)].join(' ').trim()
+    }
+  }
   return `${base} ${next}`.replace(/\s+/g, ' ').trim()
 }
 
 /**
  * Accumulates SpeechRecognition results across multiple auto-restarted sessions
- * without overwriting previously finalized words.
+ * without overwriting previously finalized words or trusting incomplete interim duplicates.
  */
 export function createSpeechAccumulator() {
   let committed = ''
@@ -108,11 +125,16 @@ export function createSpeechAccumulator() {
         sessionFinal = ''
       }
       if (sessionInterim) {
-        // Preserve trailing interim words if the browser ended the session before marking isFinal
+        // Preserve trailing interim words only when the session ends before marking isFinal
         committed = appendUniqueSegment(committed, sessionInterim)
         sessionInterim = ''
       }
       return committed
+    },
+    getFinalTranscript() {
+      let text = committed
+      if (sessionFinal) text = appendUniqueSegment(text, sessionFinal)
+      return text.trim()
     },
     getFullTranscript() {
       let text = committed

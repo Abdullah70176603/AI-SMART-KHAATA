@@ -2318,3 +2318,105 @@ test('Voice accuracy regressions: Urdu/Roman-Urdu numbers, rupaye, store queries
     await srv.close()
   }
 })
+
+test('Mobile voice number conversion: full Urdu/Roman-Urdu/mixed number table & Android cumulative SpeechRecognition', async () => {
+  const { normalizeVoiceTranscript } = await import('../src/services/aiService.js')
+
+  const phraseCases = [
+    ['Aqib ko aik sau rupay udhaar do', 100],
+    ['Aqib ko paanch sau rupay udhaar do', 500],
+    ['Aqib ko aik hazar rupay udhaar do', 1000],
+    ['Aqib ko ek hazaar rupay udhaar do', 1000],
+    ['Shahmeer ne do hazar wapis kiye', 2000],
+    ['Aqib ko teen hazar rupay udhaar do', 3000],
+    ['Aqib ko paanch hazar rupay udhaar do', 5000],
+    ['Aqib ko das hazar rupay udhaar do', 10000],
+    ['Aqib ko pandrah hazar rupay udhaar do', 15000],
+    ['Aqib ko bees hazar rupay udhaar do', 20000],
+    ['Aqib ko pachaas hazar rupay udhaar do', 50000],
+    ['Aqib ko aik lakh rupay udhaar do', 100000],
+    ['Aqib ko do lakh rupay udhaar do', 200000],
+    ['Aqib ko dedh hazar rupay udhaar do', 1500],
+    ['Aqib ko dhai hazar rupay udhaar do', 2500],
+    ['عاقب کو ایک ہزار روپے ادھار دو', 1000],
+    ['شاہمیر نے دو ہزار واپس کیے', 2000],
+    ['عاقب کو تین ہزار روپے ادھار دو', 3000],
+    ['عاقب کو پانچ سو روپے ادھار دو', 500],
+    ['عاقب کو پندرہ سو روپے ادھار دو', 1500],
+    ['عاقب کو ایک لاکھ روپے ادھار دو', 100000],
+    ['عاقب کو ڈیڑھ ہزار روپے ادھار دو', 1500],
+    ['عاقب کو ڈھائی ہزار روپے ادھار دو', 2500],
+    ['Aqib ko 2 hazar rupay udhaar do', 2000],
+    ['Aqib ko 2 thousand rupay udhaar do', 2000],
+    ['Aqib ko 1 lakh rupay udhaar do', 100000],
+    ['Aqib ko 1.5 hazar rupay udhaar do', 1500],
+    ['Aqib ko 2,500 rupay udhaar do', 2500],
+    ['Aqib ko do hazar paanch sau rupay udhaar do', 2500],
+  ]
+
+  for (const [phrase, expectedNum] of phraseCases) {
+    const normalized = normalizeVoiceTranscript(phrase).replace(/,/g, '')
+    assert.ok(
+      normalized.includes(String(expectedNum)),
+      `Expected "${phrase}" -> "${normalized}" to contain ${expectedNum}`,
+    )
+  }
+
+  // Standalone "udhaar do" must never convert "do" into 2
+  assert.equal(normalizeVoiceTranscript('Shahmeer ko udhaar do'), 'Shahmeer ko udhaar do')
+
+  // Android Chrome cumulative isFinal & interim SpeechRecognition accumulator deduplication
+  const acc = createSpeechAccumulator()
+  acc.handleResultEvent([{ 0: { transcript: 'Aqib ko' }, isFinal: false }])
+  assert.equal(acc.getFinalTranscript(), '')
+  acc.handleResultEvent([
+    { 0: { transcript: 'Aqib ko' }, isFinal: true },
+    { 0: { transcript: 'Aqib ko aik hazar' }, isFinal: true },
+  ])
+  assert.equal(acc.getFinalTranscript(), 'Aqib ko aik hazar')
+  acc.commitSession()
+  acc.handleResultEvent([{ 0: { transcript: 'aik hazar rupay udhaar do' }, isFinal: true }])
+  assert.equal(acc.commitSession(), 'Aqib ko aik hazar rupay udhaar do')
+
+  // End-to-end API parse verification for required commands + mandatory owner confirmation
+  const srv = await startTestServer()
+  try {
+    const parse = async (command) => {
+      const res = await fetch(`${srv.baseUrl}/api/ai/parse-text`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ command, output_language: 'roman_urdu', source: 'voice' }),
+      })
+      assert.equal(res.status, 200)
+      return res.json()
+    }
+
+    const c1 = await parse('Aqib ko aik hazar rupay udhaar do')
+    assert.equal(c1.intent, 'transaction_draft')
+    assert.equal(c1.tx_type, 'credit')
+    assert.equal(c1.amount, 1000)
+    assert.equal(c1.matched_customer?.full_name, 'Aqib')
+    assert.equal(c1.requires_confirmation, true)
+
+    const c2 = await parse('Shahmeer ne do hazar wapis kiye')
+    assert.equal(c2.intent, 'transaction_draft')
+    assert.equal(c2.tx_type, 'payment')
+    assert.equal(c2.amount, 2000)
+    assert.equal(c2.matched_customer?.full_name, 'Shahmeer')
+    assert.equal(c2.requires_confirmation, true)
+
+    const c3 = await parse('Ali ke khate mein pandrah sau add karo')
+    assert.equal(c3.intent, 'transaction_draft')
+    assert.equal(c3.tx_type, 'credit')
+    assert.equal(c3.amount, 1500)
+    assert.equal(c3.customer_name_detected, 'Ali')
+    assert.equal(c3.requires_confirmation, true)
+
+    const c4 = await parse('Ahmed ka balance kitna hai')
+    assert.equal(c4.intent, 'balance_query')
+    assert.equal(c4.amount, null)
+    assert.equal(c4.requires_confirmation, false)
+  } finally {
+    await srv.close()
+  }
+})

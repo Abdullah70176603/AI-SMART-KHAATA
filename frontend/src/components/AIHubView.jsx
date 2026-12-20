@@ -504,37 +504,48 @@ export default function AIHubView({ customers, health, onRefresh }) {
       speechRestartTimerRef.current = null
     }
 
+    const hasSpeechRec = Boolean(window.SpeechRecognition || window.webkitSpeechRecognition)
+    const isMobileBrowser = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent || '')
+    const skipMediaOnMobileFallback =
+      isMobileBrowser &&
+      hasSpeechRec &&
+      ((health !== null && !health.openai_configured && !health.groq_configured) ||
+        Date.now() < openAiSttCooldownUntilRef.current)
+
     let mediaStarted = false
-    try {
-      const stream = await getOrInitMicStream()
-      const preferredMime = pickSupportedMime()
-      preferredMimeRef.current = preferredMime || null
-      const recorder = new MediaRecorder(stream, {
-        ...(preferredMime ? { mimeType: preferredMime } : {}),
-        audioBitsPerSecond: 24000,
-      })
-      chunksRef.current = []
-      recorder.ondataavailable = (e) => {
-        if (e.data && e.data.size > 0) chunksRef.current.push(e.data)
+    if (!skipMediaOnMobileFallback) {
+      try {
+        const stream = await getOrInitMicStream()
+        const preferredMime = pickSupportedMime()
+        preferredMimeRef.current = preferredMime || null
+        const recorder = new MediaRecorder(stream, {
+          ...(preferredMime ? { mimeType: preferredMime } : {}),
+          audioBitsPerSecond: 24000,
+        })
+        chunksRef.current = []
+        recorder.ondataavailable = (e) => {
+          if (e.data && e.data.size > 0) chunksRef.current.push(e.data)
+        }
+        recorder.onerror = () => {
+          // Never interrupt SpeechRecognition if MediaRecorder hits an unexpected glitch
+          setSttNotice('Audio recorder paused unexpectedly — live speech recognition is still listening.')
+        }
+        recorder.onstop = () => {
+          const resolveRec = recorderStopResolveRef.current
+          recorderStopResolveRef.current = null
+          if (resolveRec) resolveRec()
+        }
+        mediaRecorderRef.current = recorder
+        recorder.start(250)
+        mediaStarted = true
+      } catch {
+        // Allow browser SpeechRecognition to still work even if MediaRecorder fails
+        mediaRecorderRef.current = null
       }
-      recorder.onerror = () => {
-        // Never interrupt SpeechRecognition if MediaRecorder hits an unexpected glitch
-        setSttNotice('Audio recorder paused unexpectedly — live speech recognition is still listening.')
-      }
-      recorder.onstop = () => {
-        const resolveRec = recorderStopResolveRef.current
-        recorderStopResolveRef.current = null
-        if (resolveRec) resolveRec()
-      }
-      mediaRecorderRef.current = recorder
-      recorder.start(250)
-      mediaStarted = true
-    } catch {
-      // Allow browser SpeechRecognition to still work even if MediaRecorder fails
+    } else {
       mediaRecorderRef.current = null
     }
 
-    const hasSpeechRec = Boolean(window.SpeechRecognition || window.webkitSpeechRecognition)
     if (!mediaStarted && !hasSpeechRec) {
       userStoppedRef.current = true
       recordingActiveRef.current = false
@@ -565,9 +576,11 @@ export default function AIHubView({ customers, health, onRefresh }) {
       clearTimeout(speechRestartTimerRef.current)
       speechRestartTimerRef.current = null
     }
-    setProcessingStage('Processing voice...')
+    setProcessingStage('Processing speech...')
 
-    // 1. Wait cleanly for SpeechRecognition final onresult/onend (bounded at 900ms)
+    // 1. Wait cleanly for SpeechRecognition final onresult/onend (longer on mobile for isFinal)
+    const isMobileBrowser = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent || '')
+    const speechWaitMs = isMobileBrowser ? 1350 : 900
     const activeRec = speechRecRef.current
     const speechWait = activeRec
       ? new Promise((resolve) => {
@@ -580,7 +593,7 @@ export default function AIHubView({ customers, health, onRefresh }) {
             resolve()
           }
           speechEndResolveRef.current = finish
-          const tid = setTimeout(finish, 900)
+          const tid = setTimeout(finish, speechWaitMs)
           try {
             activeRec.stop()
           } catch {

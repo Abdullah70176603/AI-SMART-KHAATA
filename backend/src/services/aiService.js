@@ -64,25 +64,59 @@ const URDU_NAME_ALIASES = {
   'अनस': 'anas',
 }
 
+const SPOKEN_NUMBER_WORDS = {
+  aik: 1, ek: 1, ik: 1, one: 1, 'ایک': 1, 'एक': 1,
+  do: 2, two: 2, 'دو': 2, 'दो': 2,
+  teen: 3, tin: 3, three: 3, 'تین': 3, 'तीन': 3,
+  chaar: 4, char: 4, four: 4, 'چار': 4, 'चार': 4,
+  paanch: 5, panch: 5, five: 5, 'پانچ': 5, 'पाँच': 5, 'पांच': 5,
+  chhe: 6, che: 6, chay: 6, six: 6, 'چھ': 6, 'छह': 6,
+  saat: 7, sat: 7, seven: 7, 'سات': 7, 'सात': 7,
+  aath: 8, ath: 8, eight: 8, 'آٹھ': 8, 'आठ': 8,
+  nau: 9, no: 9, nine: 9, 'نو': 9, 'नौ': 9,
+  das: 10, ten: 10, 'دس': 10, 'दस': 10,
+  gyarah: 11, gyara: 11, eleven: 11, 'گیارہ': 11,
+  barah: 12, bara: 12, twelve: 12, 'بارہ': 12,
+  terah: 13, tera: 13, thirteen: 13, 'تیرہ': 13,
+  chaudah: 14, chauda: 14, fourteen: 14, 'چودہ': 14,
+  pandrah: 15, pandra: 15, fifteen: 15, 'پندرہ': 15, 'पंद्रह': 15, 'पन्द्रह': 15,
+  solah: 16, sola: 16, sixteen: 16, 'سولہ': 16,
+  satrah: 17, satra: 17, seventeen: 17, 'سترہ': 17,
+  atharah: 18, athara: 18, eighteen: 18, 'اٹھارہ': 18,
+  unnis: 19, unees: 19, nineteen: 19, 'انیس': 19,
+  bees: 20, bis: 20, twenty: 20, 'بیس': 20, 'बीस': 20,
+  pachees: 25, pachis: 25, 'پچیس': 25,
+  tees: 30, tis: 30, thirty: 30, 'تیس': 30,
+  chalis: 40, chaalis: 40, forty: 40, 'چالیس': 40,
+  pachaas: 50, pachas: 50, fifty: 50, 'پچاس': 50, 'पचास': 50,
+  saath: 60, sath: 60, sixty: 60, 'ساٹھ': 60,
+  sattar: 70, seventy: 70, 'ستر': 70,
+  assi: 80, eighty: 80, 'اسی': 80,
+  nabbe: 90, ninety: 90, 'نوے': 90,
+}
+
+const FRACTION_MODIFIERS = {
+  dedh: 1.5, daidh: 1.5, derh: 1.5, der: 1.5, deer: 1.5, 'ڈیڑھ': 1.5, 'डेढ़': 1.5,
+  dhai: 2.5, 'ڈھائی': 2.5, 'ढाई': 2.5,
+}
+
+const SCALE_WORDS = {
+  sau: 100, so: 100, hundred: 100, 'سو': 100, 'सौ': 100,
+  hazar: 1000, hazaar: 1000, thousand: 1000, 'ہزار': 1000, 'हजार': 1000,
+  lakh: 100000, lac: 100000, laakh: 100000, 'لاکھ': 100000, 'लाख': 100000,
+}
+
+const NUM_KEYS_PATTERN = Object.keys(SPOKEN_NUMBER_WORDS).map(escapeRegex).join('|')
+const FRAC_KEYS_PATTERN = Object.keys(FRACTION_MODIFIERS).map(escapeRegex).join('|')
+const SCALE_KEYS_PATTERN = Object.keys(SCALE_WORDS).map(escapeRegex).join('|')
+
+// Matches fractional phrases ("dedh hazar", "dhai lakh") and numeric/word + scale ("aik hazar", "2 hazar", "1.5 hazar", "1 lakh")
+const SPOKEN_AMOUNT_REGEX = new RegExp(
+  `(?:^|\\s)(?:((?:${FRAC_KEYS_PATTERN}))\\s+(${SCALE_KEYS_PATTERN})|(?:(\\d+(?:\\.\\d+)?)|(${NUM_KEYS_PATTERN}))\\s+(${SCALE_KEYS_PATTERN}))(?=$|[\\s,.!?؛۔])`,
+  'gi',
+)
+
 const WORD_NUMBER_REPLACEMENTS = [
-  [/(?:پانچ\s*سو|paanch\s*s(?:au|o)|panch\s*s(?:au|o)|पाँच\s*सौ|पांच\s*सौ)/gi, ' 500 '],
-  [/(?:پندرہ\s*سو|pandrah\s*s(?:au|o)|pandra\s*s(?:au|o)|पंद्रह\s*सौ|पन्द्रह\s*सौ)/gi, ' 1500 '],
-  [/(?:ڈھائی\s*ہزار|dhai\s*haza+r|ढाई\s*हजार)/gi, ' 2500 '],
-  [/(?:ڈیڑھ\s*ہزار|derh\s*haza+r|डेढ़\s*हजार)/gi, ' 1500 '],
-  [/(?:ایک\s*ہزار|ek\s*haza+r|aik\s*haza+r|एक\s*हजार)/gi, ' 1000 '],
-  [/(?:دو\s*ہزار|do\s*haza+r|दो\s*हजार)/gi, ' 2000 '],
-  [/(?:تین\s*ہزار|teen\s*haza+r|तीन\s*हजार)/gi, ' 3000 '],
-  [/(?:چار\s*ہزار|chaar\s*haza+r|char\s*haza+r|चार\s*हजार)/gi, ' 4000 '],
-  [/(?:پانچ\s*ہزار|paanch\s*haza+r|panch\s*haza+r|पाँच\s*हजार|पांच\s*हजार)/gi, ' 5000 '],
-  [/(?:دس\s*ہزار|das\s*haza+r|दस\s*हजार)/gi, ' 10000 '],
-  [/(?:دو\s*سو|do\s*s(?:au|o)|दो\s*सौ)/gi, ' 200 '],
-  [/(?:تین\s*سو|teen\s*s(?:au|o)|तीन\s*सौ)/gi, ' 300 '],
-  [/(?:چار\s*سو|chaar\s*s(?:au|o)|char\s*s(?:au|o)|चार\s*सौ)/gi, ' 400 '],
-  [/(?:چھ\s*سو|che\s*s(?:au|o)|chay\s*s(?:au|o)|छह\s*सौ)/gi, ' 600 '],
-  [/(?:سات\s*سو|saat\s*s(?:au|o)|सात\s*सौ)/gi, ' 700 '],
-  [/(?:آٹھ\s*سو|aath\s*s(?:au|o)|आठ\s*सौ)/gi, ' 800 '],
-  [/(?:نو\s*سو|nau\s*s(?:au|o)|नौ\s*सौ)/gi, ' 900 '],
-  [/(?:ایک\s*سو|ek\s*s(?:au|o)|aik\s*s(?:au|o)|सौ\b)/gi, ' 100 '],
   [/उधार/g, ' udhaar '],
   [/रुपये|रुपए/g, ' rupay '],
   [/वापस/g, ' wapis '],
@@ -99,6 +133,43 @@ export function normalizeVoiceTranscript(text) {
   for (const [pattern, replacement] of WORD_NUMBER_REPLACEMENTS) {
     out = out.replace(pattern, replacement)
   }
+
+  // Convert fractional + numeric/word + scale phrases into exact numbers
+  out = out.replace(SPOKEN_AMOUNT_REGEX, (fullMatch, fracWord, fracScale, digitVal, numWord, unitScale) => {
+    const leadingSpace = /^\s/.test(fullMatch) ? ' ' : ''
+    if (fracWord && fracScale) {
+      const mult = FRACTION_MODIFIERS[fracWord.toLowerCase()] ?? FRACTION_MODIFIERS[fracWord]
+      const scale = SCALE_WORDS[fracScale.toLowerCase()] ?? SCALE_WORDS[fracScale]
+      if (mult && scale) return `${leadingSpace}${Math.round(mult * scale)}`
+    }
+    const base =
+      digitVal !== undefined
+        ? Number(digitVal)
+        : (SPOKEN_NUMBER_WORDS[String(numWord || '').toLowerCase()] ?? SPOKEN_NUMBER_WORDS[numWord])
+    const scale = SCALE_WORDS[String(unitScale || '').toLowerCase()] ?? SCALE_WORDS[unitScale]
+    if (Number.isFinite(base) && scale) {
+      return `${leadingSpace}${Math.round(base * scale)}`
+    }
+    return fullMatch
+  })
+
+  // Combine descending compound scales (e.g. "2000 500" -> "2500", "100000 20000" -> "120000")
+  let prev
+  do {
+    prev = out
+    out = out.replace(/\b(\d{4,7})\s+(\d{2,5})\b/g, (m, a, b) => {
+      const n1 = Number(a)
+      const n2 = Number(b)
+      if (n1 >= 1000 && n2 > 0 && n2 < n1 && n1 % 1000 === 0 && n2 < 1000) {
+        return String(n1 + n2)
+      }
+      if (n1 >= 100000 && n2 > 0 && n2 < 100000 && n1 % 100000 === 0) {
+        return String(n1 + n2)
+      }
+      return m
+    })
+  } while (out !== prev)
+
   out = out
     .replace(/\b(wapas|waapis|vapas)\b/gi, 'wapis')
     .replace(/\b(udar|udhar)\b/gi, 'udhaar')
@@ -143,7 +214,7 @@ const FILLER_AND_COMMAND_WORDS = new Set([
   'dhoondo', 'banao', 'phone', 'number', 'mobile', 'with', 'named', 'name', 'account',
   'ka', 'ke', 'ki', 'ko', 'ne', 'se', 'mein', 'me', 'par', 'pe', 'for', 'to', 'of', 'the', 'is',
   'are', 'how', 'much', 'does', 'owe', 'owes', 'remaining', 'total', 'balance', 'kitna', 'kitne',
-  'kitni', 'baqi', 'baki', 'hisaab', 'hisab', 'paise', 'paisay', 'rupay', 'rupaye', 'rupees', 'pkr', 'rs',
+  'kitni', 'baqi', 'baki', 'hisaab', 'hisab', 'paise', 'paisay', 'rupay', 'rupaye', 'rupe', 'rupee', 'rupees', 'pkr', 'rs',
   'hai', 'hain', 'hua', 'hui', 'huay', 'diye', 'diya', 'di', 'wapas', 'wapis', 'jama', 'karwaye', 'karwaya', 'kiye',
   'kardi', 'kardiye', 'bheja', 'bheje', 'liya', 'liye', 'lena', 'aur', 'and', 'aaj', 'today', 'abhi', 'likh', 'lo', 'kya', 'kis', 'kisi', 'kaun', 'sab',
   'tere', 'mere', 'uska', 'unke', 'apne', 'paas', 'pas', 'paid', 'usne', 'us', 'unho', 'unhone', 'woh', 'wo',
