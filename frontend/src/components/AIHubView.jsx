@@ -157,6 +157,16 @@ export default function AIHubView({ customers, health, onRefresh }) {
       return
     }
 
+    if (resData.intent === 'store_query') {
+      setBalanceReply(
+        resData.action_data?.summary_text ||
+          'Store summary loaded from live database.',
+      )
+      setPendingVoiceSession(null)
+      setDraft(null)
+      return
+    }
+
     if (resData.intent === 'balance_query') {
       const cust = resData.matched_customer
       const cands = resData.candidate_customers || []
@@ -268,8 +278,8 @@ export default function AIHubView({ customers, health, onRefresh }) {
       health !== null && !health.openai_configured && !health.groq_configured
     const skipOpenAi = noServerSttConfigured || Date.now() < openAiSttCooldownUntilRef.current
     const hasValidBrowserTranscript = cleanBrowserText.length >= 2
-    const preferBrowserImmediate = hasValidBrowserTranscript && !health?.groq_configured
-    setProcessingStage('Processing voice...')
+    const preferBrowserImmediate = false
+    setProcessingStage('Processing speech...')
     try {
       const outcome = await processVoiceWithFallback({
         audioBlob: blob,
@@ -288,7 +298,7 @@ export default function AIHubView({ customers, health, onRefresh }) {
           }
         },
         uploadStt: async (fileBlob, fname, lang) => {
-          const sttTimeoutMs = hasValidBrowserTranscript ? 6000 : 18000
+          const sttTimeoutMs = hasValidBrowserTranscript ? 8000 : 18000
           const controller = new AbortController()
           const abortTid = setTimeout(() => controller.abort(), sttTimeoutMs)
           try {
@@ -305,7 +315,7 @@ export default function AIHubView({ customers, health, onRefresh }) {
           }
         },
         parseText: async (textCmd, lang) => {
-          setProcessingStage('Processing voice...')
+          setProcessingStage('Processing speech...')
           const controller = new AbortController()
           const abortTid = setTimeout(() => controller.abort(), 12000)
           try {
@@ -324,8 +334,10 @@ export default function AIHubView({ customers, health, onRefresh }) {
       const finalTranscript = outcome.transcript || cleanBrowserText || ''
       setRecognizedText(finalTranscript)
       setSttLatencyMs(outcome.sttLatencyMs)
-      if (finalTranscript) {
-        showTemporarySttNotice('Transcript ready', 3000)
+      if (!finalTranscript || outcome.draft?.intent === 'unclear_intent') {
+        showTemporarySttNotice('Could not understand clearly. Please repeat.', 4000)
+      } else {
+        showTemporarySttNotice('Voice understood.', 3000)
       }
       if (outcome.draft) {
         populateDraft(outcome.draft, 'voice')

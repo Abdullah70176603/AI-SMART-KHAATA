@@ -43,11 +43,68 @@ const URDU_NAME_ALIASES = {
   'شاہمیر': 'shahmeer',
   'شہیر': 'shahmeer',
   'عاقب': 'aqib',
+  'آقب': 'aqib',
   'عمار': 'ammar',
   'حسن': 'hassan',
   'صالح': 'saleh',
   'علی': 'ali',
   'احمد': 'ahmed',
+  'انس': 'anas',
+  'عبداللہ حسن': 'abdullah hasan',
+  'عبداللہ': 'abdullah',
+  'शाहमीर': 'shahmeer',
+  'शामीर': 'shahmeer',
+  'आली': 'ali',
+  'अली': 'ali',
+  'आकिब': 'aqib',
+  'अहमद': 'ahmed',
+  'हसन': 'hassan',
+  'अम्मार': 'ammar',
+  'सालेह': 'saleh',
+  'अनस': 'anas',
+}
+
+const WORD_NUMBER_REPLACEMENTS = [
+  [/(?:پانچ\s*سو|paanch\s*s(?:au|o)|panch\s*s(?:au|o)|पाँच\s*सौ|पांच\s*सौ)/gi, ' 500 '],
+  [/(?:پندرہ\s*سو|pandrah\s*s(?:au|o)|pandra\s*s(?:au|o)|पंद्रह\s*सौ|पन्द्रह\s*सौ)/gi, ' 1500 '],
+  [/(?:ڈھائی\s*ہزار|dhai\s*haza+r|ढाई\s*हजार)/gi, ' 2500 '],
+  [/(?:ڈیڑھ\s*ہزار|derh\s*haza+r|डेढ़\s*हजार)/gi, ' 1500 '],
+  [/(?:ایک\s*ہزار|ek\s*haza+r|aik\s*haza+r|एक\s*हजार)/gi, ' 1000 '],
+  [/(?:دو\s*ہزار|do\s*haza+r|दो\s*हजार)/gi, ' 2000 '],
+  [/(?:تین\s*ہزار|teen\s*haza+r|तीन\s*हजार)/gi, ' 3000 '],
+  [/(?:چار\s*ہزار|chaar\s*haza+r|char\s*haza+r|चार\s*हजार)/gi, ' 4000 '],
+  [/(?:پانچ\s*ہزار|paanch\s*haza+r|panch\s*haza+r|पाँच\s*हजार|पांच\s*हजार)/gi, ' 5000 '],
+  [/(?:دس\s*ہزار|das\s*haza+r|दस\s*हजार)/gi, ' 10000 '],
+  [/(?:دو\s*سو|do\s*s(?:au|o)|दो\s*सौ)/gi, ' 200 '],
+  [/(?:تین\s*سو|teen\s*s(?:au|o)|तीन\s*सौ)/gi, ' 300 '],
+  [/(?:چار\s*سو|chaar\s*s(?:au|o)|char\s*s(?:au|o)|चार\s*सौ)/gi, ' 400 '],
+  [/(?:چھ\s*سو|che\s*s(?:au|o)|chay\s*s(?:au|o)|छह\s*सौ)/gi, ' 600 '],
+  [/(?:سات\s*سو|saat\s*s(?:au|o)|सात\s*सौ)/gi, ' 700 '],
+  [/(?:آٹھ\s*سو|aath\s*s(?:au|o)|आठ\s*सौ)/gi, ' 800 '],
+  [/(?:نو\s*سو|nau\s*s(?:au|o)|नौ\s*सौ)/gi, ' 900 '],
+  [/(?:ایک\s*سو|ek\s*s(?:au|o)|aik\s*s(?:au|o)|सौ\b)/gi, ' 100 '],
+  [/उधार/g, ' udhaar '],
+  [/रुपये|रुपए/g, ' rupay '],
+  [/वापस/g, ' wapis '],
+  [/जमा/g, ' jama '],
+  [/बैलेंस/g, ' balance '],
+  [/खाते|खाता/g, ' khate '],
+  [/आज/g, ' aaj '],
+  [/कितना/g, ' kitna '],
+  [/किए|किया/g, ' kiye '],
+]
+
+export function normalizeVoiceTranscript(text) {
+  let out = normalizeDigits(String(text || ''))
+  for (const [pattern, replacement] of WORD_NUMBER_REPLACEMENTS) {
+    out = out.replace(pattern, replacement)
+  }
+  out = out
+    .replace(/\b(wapas|waapis|vapas)\b/gi, 'wapis')
+    .replace(/\b(udar|udhar)\b/gi, 'udhaar')
+    .replace(/\s+/g, ' ')
+    .trim()
+  return out
 }
 
 function normalizeDigits(text) {
@@ -86,9 +143,10 @@ const FILLER_AND_COMMAND_WORDS = new Set([
   'dhoondo', 'banao', 'phone', 'number', 'mobile', 'with', 'named', 'name', 'account',
   'ka', 'ke', 'ki', 'ko', 'ne', 'se', 'mein', 'me', 'par', 'pe', 'for', 'to', 'of', 'the', 'is',
   'are', 'how', 'much', 'does', 'owe', 'owes', 'remaining', 'total', 'balance', 'kitna', 'kitne',
-  'kitni', 'baqi', 'baki', 'hisaab', 'hisab', 'paise', 'paisay', 'rupay', 'rupees', 'pkr', 'rs',
+  'kitni', 'baqi', 'baki', 'hisaab', 'hisab', 'paise', 'paisay', 'rupay', 'rupaye', 'rupees', 'pkr', 'rs',
   'hai', 'hain', 'hua', 'hui', 'huay', 'diye', 'diya', 'di', 'wapas', 'wapis', 'jama', 'karwaye', 'karwaya', 'kiye',
   'kardi', 'kardiye', 'bheja', 'bheje', 'liya', 'liye', 'lena', 'aur', 'and', 'aaj', 'today', 'abhi', 'likh', 'lo', 'kya', 'kis', 'kisi', 'kaun', 'sab',
+  'tere', 'mere', 'uska', 'unke', 'apne', 'paas', 'pas', 'paid', 'usne', 'us', 'unho', 'unhone', 'woh', 'wo',
 ])
 
 function phoneticKey(word) {
@@ -104,6 +162,7 @@ function phoneticKey(word) {
     .replace(/w/g, 'v')
     .replace(/ee|ea|ii|ie|ei/g, 'i')
     .replace(/oo|uu|ou/g, 'u')
+    .replace(/([aeiou])h(?![aeiou])/g, '$1')
     .replace(/aa+/g, 'a')
   // Collapse consecutive repeated letters while keeping distinct vowels (so Amir != Ammar)
   return s.replace(/(.)\1+/g, '$1')
@@ -216,9 +275,10 @@ export async function resolveCustomerCandidates(db, inputTextOrName, preloadedCu
   for (const c of customers) {
     let { score, matchType, matchedWord } = scoreNameSimilarity(rawTokens, c.full_name)
     const custTokens = c.full_name.toLowerCase().trim().split(/\s+/).filter((t) => t.length >= 2)
-    // Never auto-merge a multi-word name (e.g. "Abdullah Hasan") into a single-word customer ("Hassan")
-    if (matchType !== 'exact' && rawTokens.length >= 2 && custTokens.length === 1 && score >= 0.68) {
+    // Never auto-merge a multi-word name (e.g. "Abdullah Hasan"/"Abdullah Hassan") into a single-word customer ("Hassan")
+    if (rawTokens.length >= 2 && custTokens.length === 1 && score >= 0.68 && c.full_name.toLowerCase().trim() !== rawTokens.join(' ')) {
       score = Math.min(score, 0.72)
+      matchType = 'partial'
     }
     if (score >= 0.68) {
       scored.push({ customer: c, score, matchType, matchedWord })
@@ -304,7 +364,7 @@ function cleanCommandNamePhrase(text) {
 
 export async function ruleParseCommand(db, text, preloadedCustomers = null) {
   const raw = String(text || '').trim()
-  const normText = normalizeDigits(raw)
+  const normText = normalizeVoiceTranscript(raw)
   const phoneDetected = extractPhoneHint(normText)
   // Strip phone number before matching PKR currency amounts
   const textWithoutPhone = phoneDetected
@@ -312,12 +372,12 @@ export async function ruleParseCommand(db, text, preloadedCustomers = null) {
     : normText
   let lower = textWithoutPhone.toLowerCase()
   for (const [urduName, romanName] of Object.entries(URDU_NAME_ALIASES)) {
-    if (normText.includes(urduName)) {
+    if (raw.includes(urduName) || normText.includes(urduName)) {
       lower = `${lower} ${romanName}`
     }
   }
 
-  const amtMatch = lower.match(/(?:rs\.?|pkr|rupay|rupees|روپے)?\s*([\d,]+(?:\.\d{1,2})?)/)
+  const amtMatch = lower.match(/(?:rs\.?|pkr|rupaye?|rupees|روپے)?\s*(\d[\d,]*(?:\.\d{1,2})?)/)
   const amount = amtMatch ? Number(amtMatch[1].replace(/,/g, '')) : null
 
   const customers = preloadedCustomers
@@ -333,7 +393,7 @@ export async function ruleParseCommand(db, text, preloadedCustomers = null) {
       .replace(/^\s*(?:yaar|yar|bhai|janu|zara|please|ok|acha|suno)\s+/i, '')
       .trim()
     const nameHint = strippedRaw.match(
-      /^\s*([A-Za-z\u0600-\u06FF]+(?:\s+[A-Za-z\u0600-\u06FF]+)?)\s+(?:ka|ke|ki|ne|کا|کے|کی|نے)\b/i,
+      /^\s*([A-Za-z\u0600-\u06FF]+(?:\s+[A-Za-z\u0600-\u06FF]+)?)(?:\s*,\s*|\s+(?:ka|ke|ki|ko|ne|کا|کے|کی|کو|نے)\b)/i,
     )
     if (nameHint) {
       detectedName = nameHint[1].trim()
@@ -464,11 +524,40 @@ export async function ruleParseCommand(db, text, preloadedCustomers = null) {
     }
   }
 
-  // 6. Single-customer Balance Query (never treat a question without an amount as a new customer!)
+  // 6. Store-level Today / Monthly Summary Queries (e.g. "Aaj kitna udhaar diya?", "Aaj kitni payments receive hui?")
   const hasQuestionCue =
     /\b(balance|batao|bataiye|kitna|kitne|kitni|baqi|baki|hisaab|hisab|total|how much|owe|owes|remaining|check|dekhna)\b/i.test(lower) ||
     raw.includes('?') ||
-    ['بیلنس', 'حساب', 'کتنا', 'کتنے', 'باقی', 'بتاؤ'].some((w) => lower.includes(w))
+    ['بیلنس', 'حساب', 'کتنا', 'کتنے', 'کتنی', 'باقی', 'بتاؤ'].some((w) => lower.includes(w))
+
+  const hasStoreTimeCue =
+    /\b(aaj|today|is month|this month|mahine)\b/i.test(lower) ||
+    ['آج', 'اس مہینے'].some((w) => raw.includes(w))
+
+  if (hasQuestionCue && hasStoreTimeCue && amount === null && !matched && !detectedName) {
+    const isPaymentStoreQ = /\b(payment|payments|receive|received|jama|wapas|wapis|موصول)\b/i.test(lower)
+    const isCreditStoreQ = /\b(udhaar|udhar|credit|ادھار)\b/i.test(lower)
+    const scope = isPaymentStoreQ && !isCreditStoreQ
+      ? 'today_payments'
+      : isCreditStoreQ && !isPaymentStoreQ
+        ? 'today_credit'
+        : 'store_summary'
+    return {
+      intent: 'store_query',
+      query_scope: scope,
+      tx_type: scope === 'today_payments' ? 'payment' : scope === 'today_credit' ? 'credit' : null,
+      amount: null,
+      customer_name_detected: null,
+      matched_customer: null,
+      candidate_customers: [],
+      ambiguous_customer: false,
+      description: raw,
+      requires_confirmation: false,
+      mode: 'fast_local_rule',
+    }
+  }
+
+  // 7. Single-customer Balance Query (never treat a question without an amount as a new customer!)
 
   const isBalanceQuery =
     (hasQuestionCue && amount === null) ||
@@ -556,7 +645,28 @@ export async function ruleParseCommand(db, text, preloadedCustomers = null) {
 }
 
 async function hydrateIntentActionData(db, result, customers) {
-  if (!result || !['outstanding_summary', 'search_customer', 'search_transactions', 'ledger_report'].includes(result.intent)) {
+  if (!result || !['outstanding_summary', 'search_customer', 'search_transactions', 'ledger_report', 'store_query'].includes(result.intent)) {
+    return result
+  }
+
+  if (result.intent === 'store_query') {
+    const metrics = await getDashboardMetrics(db)
+    const scope = result.query_scope || 'store_summary'
+    const summaryText =
+      scope === 'today_credit'
+        ? `Aaj total Rs. ${Number(metrics.today_credit || 0).toLocaleString('en-US')} ka udhaar diya gaya hai (Monthly credit: Rs. ${Number(metrics.monthly_credit || 0).toLocaleString('en-US')}).`
+        : scope === 'today_payments'
+          ? `Aaj total Rs. ${Number(metrics.today_payments || 0).toLocaleString('en-US')} payments receive hui hain (Monthly payments: Rs. ${Number(metrics.monthly_payments || 0).toLocaleString('en-US')}).`
+          : `Aaj ka khata: Credit Rs. ${Number(metrics.today_credit || 0).toLocaleString('en-US')}, Payments Rs. ${Number(metrics.today_payments || 0).toLocaleString('en-US')}, Total Outstanding Rs. ${Number(metrics.total_outstanding_credit || 0).toLocaleString('en-US')}.`
+    result.action_data = {
+      scope,
+      summary_text: summaryText,
+      today_credit: Number(metrics.today_credit || 0),
+      today_payments: Number(metrics.today_payments || 0),
+      monthly_credit: Number(metrics.monthly_credit || 0),
+      monthly_payments: Number(metrics.monthly_payments || 0),
+      total_outstanding_credit: Number(metrics.total_outstanding_credit || 0),
+    }
     return result
   }
 
@@ -877,7 +987,7 @@ export async function extractTransactionFromText(
 
   const clearlyResolvedLocally =
     !needsScriptTranslation &&
-    (['outstanding_summary', 'search_customer', 'search_transactions', 'ledger_report', 'unclear_intent'].includes(
+    (['outstanding_summary', 'search_customer', 'search_transactions', 'ledger_report', 'store_query', 'unclear_intent'].includes(
       localParsed.intent,
     ) ||
       (localParsed.intent === 'add_customer' && localParsed.customer_name_detected !== null) ||
@@ -1083,12 +1193,12 @@ async function runStt(db, audioBuffer, filename, outputLanguage = 'roman_urdu', 
   let sttPrompt
   if (langMode === 'english') {
     sttLanguage = 'en'
-    sttPrompt = `English retail khata command. Customers: ${namesHint}.`
+    sttPrompt = `English retail khata command for Al Jannat Store. Words: credit, payment, balance, udhaar, rupees. Customers: ${namesHint}.`
   } else if (langMode === 'urdu') {
     sttLanguage = 'ur'
-    sttPrompt = `اردو کھاتہ کمانڈ۔ کسٹمرز: ${namesHint}۔`
+    sttPrompt = `الجنت سٹور اردو کھاتہ کمانڈ۔ الفاظ: ادھار، بیلنس، روپے، پیمنٹ، آج، کتنا، واپس۔ کسٹمرز: عاقب، شاہمیر، عمار، حسن، صالح، انس، ${namesHint}۔`
   } else {
-    sttPrompt = `Roman Urdu only (Latin alphabet). Customers: ${namesHint}.`
+    sttPrompt = `Roman Urdu in Latin alphabet ONLY (never Devanagari or Arabic script). Examples: Aqib ka balance kitna hai? Shahmeer ko 500 rupay ka udhaar do. Ali ne 2000 rupay wapis kiye. Aaj kitna udhaar diya? Aaj kitni payments receive hui? Customers: ${namesHint}.`
   }
 
   let transcript = ''
@@ -1225,7 +1335,7 @@ export async function transcribeVoiceOnly(
   const resolvedLocally =
     Boolean(transcript) &&
     scriptMatches &&
-    (['outstanding_summary', 'search_customer', 'search_transactions', 'ledger_report'].includes(
+    (['outstanding_summary', 'search_customer', 'search_transactions', 'ledger_report', 'store_query'].includes(
       fast.intent,
     ) ||
       (fast.intent === 'add_customer' && fast.customer_name_detected !== null) ||

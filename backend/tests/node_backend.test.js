@@ -2248,3 +2248,73 @@ test('Delete khata transaction and delete customer safely recalculate balances a
     await srv.close()
   }
 })
+
+test('Voice accuracy regressions: Urdu/Roman-Urdu numbers, rupaye, store queries, and multi-word safety', async () => {
+  const srv = await startTestServer()
+  try {
+    const parse = async (command) => {
+      const res = await fetch(`${srv.baseUrl}/api/ai/parse-text`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ command, output_language: 'roman_urdu', source: 'voice' }),
+      })
+      assert.equal(res.status, 200)
+      return res.json()
+    }
+
+    // 1. Aqib ka balance kitna hai?
+    const r1 = await parse('Aqib ka balance kitna hai?')
+    assert.equal(r1.intent, 'balance_query')
+    assert.equal(r1.matched_customer?.full_name, 'Aqib')
+
+    // 2. Shahmeer ko 500 rupaye / paanch sau ka udhaar do.
+    const r2 = await parse('Shahmeer ko paanch sau rupaye ka udhaar do.')
+    assert.equal(r2.intent, 'transaction_draft')
+    assert.equal(r2.tx_type, 'credit')
+    assert.equal(r2.amount, 500)
+    assert.equal(r2.matched_customer?.full_name, 'Shahmeer')
+
+    // 3. Ali ne 2000 rupay wapis kiye (new customer Ali + do hazaar)
+    const r3 = await parse('Ali ne do hazaar rupay wapis kiye.')
+    assert.equal(r3.intent, 'transaction_draft')
+    assert.equal(r3.tx_type, 'payment')
+    assert.equal(r3.amount, 2000)
+    assert.equal(r3.customer_name_detected, 'Ali')
+
+    // 4. Ahmed, tere khate mein pandrah sau add karo. (comma must never break amount)
+    const r4 = await parse('Ahmed, tere khate mein pandrah sau add karo.')
+    assert.equal(r4.intent, 'transaction_draft')
+    assert.equal(r4.tx_type, 'credit')
+    assert.equal(r4.amount, 1500)
+    assert.equal(r4.customer_name_detected, 'Ahmed')
+
+    // 5. Aaj kitna udhaar diya? -> store_query
+    const r5 = await parse('Aaj kitna udhaar diya?')
+    assert.equal(r5.intent, 'store_query')
+    assert.equal(r5.action_data?.scope, 'today_credit')
+    assert.ok(String(r5.action_data?.summary_text || '').includes('udhaar'))
+
+    // 6. Aaj kitni payments receive hui? -> store_query
+    const r6 = await parse('Aaj kitni payments receive hui?')
+    assert.equal(r6.intent, 'store_query')
+    assert.equal(r6.action_data?.scope, 'today_payments')
+    assert.ok(String(r6.action_data?.summary_text || '').includes('payments'))
+
+    // 7. Abdullah Hassan ke paanch so add karo -> never auto-selects Hassan
+    const r7 = await parse('Abdullah Hassan ke paanch so add karo udhaar mein.')
+    assert.equal(r7.intent, 'transaction_draft')
+    assert.equal(r7.tx_type, 'credit')
+    assert.equal(r7.amount, 500)
+    assert.equal(r7.matched_customer, null)
+    assert.equal(r7.ambiguous_customer, true)
+
+    // 8. Urdu script with Urdu number words: شاہمیر کو پانچ سو روپے کا ادھار دو
+    const r8 = await parse('شاہمیر کو پانچ سو روپے کا ادھار دو')
+    assert.equal(r8.intent, 'transaction_draft')
+    assert.equal(r8.tx_type, 'credit')
+    assert.equal(r8.amount, 500)
+    assert.equal(r8.matched_customer?.full_name, 'Shahmeer')
+  } finally {
+    await srv.close()
+  }
+})
